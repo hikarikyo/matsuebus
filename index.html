@@ -1,200 +1,334 @@
 <!DOCTYPE html>
-<html lang="ja" data-theme="dark">
+<html lang="ja">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>松江・出雲バスナビ - 路線バス時刻検索</title>
-  <meta name="description" content="松江市・出雲市の路線バス時刻表を簡単に検索。発車時刻表の確認や経路検索が可能です。" />
-  <meta name="theme-color" content="#0a0e1a" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>松江・出雲バスナビ - 路線バス時刻・経路検索</title>
+  <meta name="description" content="松江市交通局・一畑バスの公式GTFSオープンデータに対応。バス停の発車時刻表、直通・乗換経路検索、運賃や接近情報リンクをオフラインでも高速に検索できます。" />
+  <meta name="color-scheme" content="light dark" />
+  <script>
+    // FOUC防止: 初期描画前に保存済みカラースキームを適用
+    try {
+      var savedScheme = localStorage.getItem('color-scheme');
+      if (savedScheme === 'light' || savedScheme === 'dark') {
+        document.querySelector('meta[name="color-scheme"]').content = savedScheme;
+      }
+    } catch (e) {}
+  </script>
+  <meta name="theme-color" content="#0b1120" media="(prefers-color-scheme: dark)" />
+  <meta name="theme-color" content="#f4f7fb" media="(prefers-color-scheme: light)" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <link rel="manifest" href="manifest.json" />
-  <link rel="stylesheet" href="style.css?v=20261018" />
-  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🚌</text></svg>" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;500;600;700&display=swap" />
+  <link rel="stylesheet" href="style.css?v=20261113" />
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='24' fill='%231d4ed8'/><text x='50' y='72' font-size='60' text-anchor='middle'>🚌</text></svg>" />
 </head>
 <body>
+  <a href="#main-content" class="skip-link visually-hidden">メインコンテンツへ移動</a>
+
   <!-- ヘッダー -->
   <header class="header">
     <div class="header-inner">
       <div class="header-brand">
-        <span class="header-logo">🚌</span>
+        <span class="header-logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M8 6v6M15 6v6M2 12h19.6M18 18h3s.5-1.7.8-2.8c.1-.4.2-.8.2-1.2 0-.4-.1-.8-.2-1.2l-1.4-5C20.1 6.8 19.1 6 18 6H4a2 2 0 0 0-2 2v10h3"/>
+            <circle cx="7" cy="18" r="2"/>
+            <path d="M9 18h5"/>
+            <circle cx="16" cy="18" r="2"/>
+          </svg>
+        </span>
         <div>
-          <div class="header-title">松江・出雲バスナビ</div>
-          <div class="header-subtitle">MATSUE & IZUMO BUS NAVIGATOR</div>
+          <h1 class="header-title">松江・出雲バスナビ</h1>
+          <p class="header-subtitle">MATSUE &amp; IZUMO BUS NAVIGATOR</p>
         </div>
       </div>
-      <button id="theme-toggle" class="theme-toggle" aria-label="テーマ切り替え">🌙</button>
+
+      <div class="header-actions">
+        <span id="header-data-pill" class="data-status-pill" title="GTFSダイヤ収録期間">ダイヤ読込中</span>
+        <button type="button" id="theme-toggle" class="theme-toggle" aria-label="テーマを切り替え">
+          <span class="theme-icon theme-icon-to-light" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="4"/>
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+            </svg>
+          </span>
+          <span class="theme-icon theme-icon-to-dark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
+            </svg>
+          </span>
+          <span class="visually-hidden theme-label-to-light">ライトモードに切り替え</span>
+          <span class="visually-hidden theme-label-to-dark">ダークモードに切り替え</span>
+        </button>
+      </div>
     </div>
   </header>
 
   <!-- タブナビゲーション -->
-  <nav class="nav-tabs" aria-label="メインナビゲーション">
-    <div class="nav-tabs-inner">
-      <button class="tab-btn active" data-tab="route" aria-selected="true">
-        <span class="tab-btn-icon">🗺️</span>
+  <nav class="nav-tabs" aria-label="機能切り替え">
+    <div class="nav-tabs-inner" role="tablist" aria-label="検索モード">
+      <button type="button" class="tab-btn" id="tab-btn-route" role="tab" data-tab="route" aria-selected="true" tabindex="0">
+        <span class="tab-btn-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="6" cy="19" r="3"/>
+            <path d="M9 19h8.5a3.5 3.5 0 0 0 0-7h-11a3.5 3.5 0 0 1 0-7H15"/>
+            <circle cx="18" cy="5" r="3"/>
+          </svg>
+        </span>
         <span>経路検索</span>
       </button>
-      <button class="tab-btn" data-tab="timetable" aria-selected="false">
-        <span class="tab-btn-icon">🕐</span>
+      <button type="button" class="tab-btn" id="tab-btn-timetable" role="tab" data-tab="timetable" aria-selected="false" tabindex="-1">
+        <span class="tab-btn-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="10"/>
+            <polyline points="12 6 12 12 16 14"/>
+          </svg>
+        </span>
         <span>時刻表</span>
       </button>
     </div>
   </nav>
 
   <!-- メインコンテンツ -->
-  <main class="main-content">
+  <main id="main-content" class="main-content">
 
     <!-- GTFS有効期間外などの案内バナー -->
-    <div id="feed-notice-banner"></div>
+    <div id="feed-notice-banner" aria-live="polite"></div>
 
     <!-- ===== 経路検索タブ ===== -->
-    <section id="route-tab" class="tab-pane active" aria-label="経路検索">
-      <div class="glass-card">
-        <div class="route-form">
-          <!-- 出発地 -->
-          <div class="route-input-group">
-            <label class="route-input-label" for="route-from-input">出発</label>
-            <span class="route-input-icon">📍</span>
-            <input
-              type="text"
-              id="route-from-input"
-              class="route-input"
-              placeholder="出発地を入力..."
-              autocomplete="off"
-            />
-            <div id="route-from-results" class="autocomplete-dropdown" role="listbox"></div>
-            <div class="route-quick-inputs">
-              <button type="button" class="route-quick-btn" id="btn-route-from-matsue">🚉 松江駅</button>
-              <button type="button" class="route-quick-btn" id="btn-route-from-nearby">📍 現在地近く</button>
-            </div>
-          </div>
+    <section id="route-tab" class="tab-pane" role="tabpanel" aria-labelledby="tab-btn-route">
+      <div class="tab-pane-inner">
+        <div class="glass-card route-search-card">
+          <form id="route-search-form" class="route-form" novalidate>
+            <div class="route-stops-stack">
+              <!-- 出発地 -->
+              <div class="route-input-group">
+                <label class="route-input-label" for="route-from-input">
+                  <span class="stop-dot origin" aria-hidden="true"></span>
+                  <span>出発バス停</span>
+                </label>
+                <div class="input-field-wrap">
+                  <span class="route-input-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/>
+                      <circle cx="12" cy="10" r="3"/>
+                    </svg>
+                  </span>
+                  <input
+                    type="text"
+                    id="route-from-input"
+                    class="route-input"
+                    placeholder="出発地（例: 松江駅、しまね...）"
+                    autocomplete="off"
+                    role="combobox"
+                    aria-autocomplete="list"
+                    aria-expanded="false"
+                    aria-controls="route-from-results"
+                  />
+                  <button type="button" id="route-from-clear" class="input-clear-btn" aria-label="出発地をクリア">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+                  </button>
+                  <div id="route-from-results" class="autocomplete-dropdown" role="listbox" aria-label="出発地候補"></div>
+                </div>
+                <div class="route-quick-inputs">
+                  <button type="button" class="route-quick-btn" id="btn-route-from-matsue">🚉 松江駅</button>
+                  <button type="button" class="route-quick-btn" id="btn-route-from-onsen">♨️ しんじ湖温泉駅</button>
+                  <button type="button" class="route-quick-btn" id="btn-route-from-nearby">📍 現在地近く</button>
+                </div>
+              </div>
 
-          <!-- 入れ替えボタン -->
-          <div style="display:flex; justify-content:center; margin: -6px 0;">
-            <button id="route-swap-btn" class="route-swap-btn" aria-label="出発地と目的地を入れ替え" title="入れ替え">⇅</button>
-          </div>
+              <!-- 入れ替えボタン -->
+              <div class="route-swap-row">
+                <div class="route-swap-line" aria-hidden="true"></div>
+                <button type="button" id="route-swap-btn" class="route-swap-btn" aria-label="出発地と目的地を入れ替え" title="出発と到着を入れ替え">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="m3 16 4 4 4-4M7 20V4M21 8l-4-4-4 4M17 4v16"/>
+                  </svg>
+                </button>
+              </div>
 
-          <!-- 目的地 -->
-          <div class="route-input-group">
-            <label class="route-input-label" for="route-to-input">到着</label>
-            <span class="route-input-icon">🏁</span>
-            <input
-              type="text"
-              id="route-to-input"
-              class="route-input"
-              placeholder="目的地を入力..."
-              autocomplete="off"
-            />
-            <div id="route-to-results" class="autocomplete-dropdown" role="listbox"></div>
-            <div class="route-quick-inputs">
-              <button type="button" class="route-quick-btn" id="btn-route-to-matsue">🚉 松江駅</button>
-              <button type="button" class="route-quick-btn" id="btn-route-to-nearby">📍 現在地近く</button>
+              <!-- 目的地 -->
+              <div class="route-input-group">
+                <label class="route-input-label" for="route-to-input">
+                  <span class="stop-dot dest" aria-hidden="true"></span>
+                  <span>到着バス停</span>
+                </label>
+                <div class="input-field-wrap">
+                  <span class="route-input-icon" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z"/>
+                      <line x1="4" x2="4" y1="22" y2="15"/>
+                    </svg>
+                  </span>
+                  <input
+                    type="text"
+                    id="route-to-input"
+                    class="route-input"
+                    placeholder="目的地（例: 島根大学前、出雲大社...）"
+                    autocomplete="off"
+                    role="combobox"
+                    aria-autocomplete="list"
+                    aria-expanded="false"
+                    aria-controls="route-to-results"
+                  />
+                  <button type="button" id="route-to-clear" class="input-clear-btn" aria-label="目的地をクリア">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+                  </button>
+                  <div id="route-to-results" class="autocomplete-dropdown" role="listbox" aria-label="目的地候補"></div>
+                </div>
+                <div class="route-quick-inputs">
+                  <button type="button" class="route-quick-btn" id="btn-route-to-matsue">🚉 松江駅</button>
+                  <button type="button" class="route-quick-btn" id="btn-route-to-izumo">⛩️ ＪＲ出雲市駅</button>
+                  <button type="button" class="route-quick-btn" id="btn-route-to-nearby">📍 現在地近く</button>
+                </div>
+              </div>
             </div>
-          </div>
 
-          <!-- 日時・オプション -->
-          <div class="route-options">
-            <div>
-              <label class="route-input-label" for="route-date">日付</label>
-              <input type="date" id="route-date" class="route-option-input" />
+            <!-- 日時・オプション -->
+            <div class="route-options-panel">
+              <div class="route-options">
+                <div class="option-field">
+                  <label class="route-input-label" for="route-date">日付</label>
+                  <input type="date" id="route-date" class="route-option-input" />
+                </div>
+                <div class="option-field">
+                  <label class="route-input-label" for="route-time">時刻</label>
+                  <input type="time" id="route-time" class="route-option-input" />
+                </div>
+                <div class="option-field option-field-type">
+                  <label class="route-input-label" for="route-type">検索条件</label>
+                  <select id="route-type" class="route-option-select" name="route-type">
+                    <option value="departure">出発時刻</option>
+                    <option value="arrival">到着時刻</option>
+                    <option value="first">始発</option>
+                    <option value="last">終バス</option>
+                  </select>
+                </div>
+              </div>
+              <div class="route-time-actions">
+                <button type="button" id="btn-route-now" class="route-quick-btn">
+                  <span aria-hidden="true">🕒</span> 今すぐ
+                </button>
+              </div>
             </div>
-            <div>
-              <label class="route-input-label" for="route-time">時刻</label>
-              <input type="time" id="route-time" class="route-option-input" />
-            </div>
-            <div>
-              <label class="route-input-label" for="route-type">検索種別</label>
-              <select id="route-type" class="route-option-select">
-                <option value="departure">出発時刻指定</option>
-                <option value="arrival">到着時刻指定</option>
-                <option value="first">始発</option>
-                <option value="last">終電・終バス</option>
-              </select>
-            </div>
-          </div>
 
-          <!-- 検索ボタン -->
-          <button id="route-search-btn" class="route-search-btn">
-            <span>🔍</span>
-            <span>経路を検索</span>
-          </button>
+            <!-- 検索フォームエラー（非ブロッキング） -->
+            <div id="route-form-error" class="inline-form-error hidden" role="alert"></div>
+
+            <!-- 検索ボタン -->
+            <button type="submit" id="route-search-btn" class="route-search-btn">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="11" cy="11" r="8"/>
+                <path d="m21 21-4.3-4.3"/>
+              </svg>
+              <span>経路を検索</span>
+            </button>
+          </form>
         </div>
+
+        <!-- お気に入り経路エリア -->
+        <div id="fav-routes-container"></div>
+
+        <!-- 検索結果 -->
+        <div id="route-results-container" aria-live="polite"></div>
       </div>
-
-      <!-- お気に入り経路エリア -->
-      <div id="fav-routes-container"></div>
-
-      <!-- 検索結果 -->
-      <div id="route-results-container"></div>
     </section>
 
     <!-- ===== 時刻表タブ ===== -->
-    <section id="timetable-tab" class="tab-pane" aria-label="時刻表">
-      <!-- 検索ボックス -->
-      <div class="search-container">
-        <div class="search-input-wrapper">
-          <span class="search-icon">🔍</span>
-          <input
-            type="text"
-            id="stop-search-input"
-            class="search-input"
-            placeholder="バス停・駅名を入力..."
-            autocomplete="off"
-            aria-label="バス停検索"
-          />
-          <button id="stop-search-clear" class="search-clear" aria-label="クリア">✕</button>
+    <section id="timetable-tab" class="tab-pane" role="tabpanel" aria-labelledby="tab-btn-timetable" hidden="until-found">
+      <div class="tab-pane-inner">
+        <!-- 検索ボックス -->
+        <div class="search-container">
+          <label for="stop-search-input" class="visually-hidden">バス停・駅名を検索</label>
+          <div class="search-input-wrapper">
+            <span class="search-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="11" cy="11" r="8"/>
+                <path d="m21 21-4.3-4.3"/>
+              </svg>
+            </span>
+            <input
+              type="text"
+              id="stop-search-input"
+              class="search-input"
+              placeholder="バス停名・よみがなで検索（例: まつえ、島根大学）"
+              autocomplete="off"
+              role="combobox"
+              aria-autocomplete="list"
+              aria-expanded="false"
+              aria-controls="stop-search-results"
+            />
+            <button type="button" id="stop-search-clear" class="input-clear-btn" aria-label="検索文字をクリア">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+            </button>
+          </div>
+          <div id="stop-search-results" class="autocomplete-dropdown" role="listbox" aria-label="バス停検索候補"></div>
         </div>
-        <div id="stop-search-results" class="autocomplete-dropdown" role="listbox"></div>
-      </div>
 
-      <!-- クイックアクセス -->
-      <div class="quick-access-container">
-        <button id="btn-matsue-station" class="quick-btn">
-          <span class="quick-btn-icon">🚉</span>松江駅
-        </button>
-        <button id="btn-nearby-stops" class="quick-btn">
-          <span class="quick-btn-icon">📍</span>現在地から探す
-        </button>
-      </div>
-
-      <!-- 時刻表の表示条件（日付・始発から全便切り替え） -->
-      <div class="timetable-filter-bar glass-card">
-        <div class="tt-mode-group" role="group" aria-label="表示時刻モード">
-          <button type="button" class="tt-mode-btn active" data-tt-mode="now">🕐 現在時刻以降</button>
-          <button type="button" class="tt-mode-btn" data-tt-mode="all">🌅 始発から全便</button>
+        <!-- クイックアクセス -->
+        <div class="quick-access-container">
+          <button type="button" id="btn-matsue-station" class="quick-btn">
+            <span class="quick-btn-icon" aria-hidden="true">🚉</span>
+            <span>松江駅</span>
+          </button>
+          <button type="button" id="btn-nearby-stops" class="quick-btn">
+            <span class="quick-btn-icon" aria-hidden="true">📍</span>
+            <span>現在地から探す</span>
+          </button>
         </div>
-        <div class="tt-date-group">
-          <input type="date" id="timetable-date" class="route-option-input tt-date-input" aria-label="時刻表の日付" />
-          <button type="button" id="btn-timetable-today" class="route-quick-btn">今日</button>
+
+        <!-- 時刻表の表示条件（日付・始発から全便切り替え） -->
+        <div class="timetable-filter-bar glass-card">
+          <div class="tt-mode-group" role="group" aria-label="表示時刻範囲">
+            <button type="button" class="tt-mode-btn active" data-tt-mode="now" aria-pressed="true">🕐 これから</button>
+            <button type="button" class="tt-mode-btn" data-tt-mode="all" aria-pressed="false">🌅 始発〜終車</button>
+          </div>
+          <div class="tt-date-group">
+            <label for="timetable-date" class="visually-hidden">時刻表の日付</label>
+            <input type="date" id="timetable-date" class="route-option-input tt-date-input" />
+            <button type="button" id="btn-timetable-today" class="route-quick-btn">今日</button>
+          </div>
         </div>
+
+        <!-- お気に入りバス停エリア -->
+        <div id="fav-stops-container"></div>
+
+        <!-- 発車時刻表示エリア -->
+        <div id="departures-container" aria-live="polite"></div>
       </div>
-
-      <!-- お気に入りバス停エリア -->
-      <div id="fav-stops-container"></div>
-
-      <!-- 発車時刻表示エリア -->
-      <div id="departures-container"></div>
     </section>
 
   </main>
 
-  <!-- トースト通知 -->
-  <div id="toast-notification" class="toast-notification" aria-live="polite"></div>
+  <!-- トースト通知領域（Popover Manual API + フォールバック） -->
+  <div id="toast-region" class="toast-region" role="region" aria-label="通知">
+    <div id="toast-notification" class="toast-notification" popover="manual" role="status" aria-live="polite">
+      <span id="toast-message" class="toast-message"></span>
+      <button type="button" id="toast-close-btn" class="toast-close-btn" aria-label="通知を閉じる">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+      </button>
+    </div>
+  </div>
 
   <!-- ローディング表示 -->
-  <div id="loading-overlay" class="loading-overlay">
-    <div class="loading-spinner"></div>
+  <div id="loading-overlay" class="loading-overlay" role="status" aria-label="データ読み込み中">
+    <div class="loading-spinner" aria-hidden="true"></div>
     <div class="loading-text">バスデータを読み込み中...</div>
-    <div id="loading-progress" class="loading-progress">データをダウンロードしています (0%)</div>
+    <div id="loading-progress" class="loading-progress">最新の路線・時刻表を準備しています</div>
   </div>
 
   <footer class="footer">
-    <p>交通データは松江市交通局および一畑バスの標準的なバス情報フォーマット（GTFS-JP）に基づいています（2026年10月1日改正ダイヤに対応）。</p>
+    <p>交通データは松江市交通局および一畑バスの標準的なバス情報フォーマット（GTFS-JP）に基づいています（2026年11月1日改正ダイヤに対応）。</p>
+    <p id="footer-feed-meta" class="footer-feed-meta"></p>
     <p>データ提供: <a href="https://matsue-bus.jp/opendata" target="_blank" rel="noopener">松江市交通局オープンデータ</a></p>
   </footer>
 
   <!-- 事前パース済みGTFSデータ & アプリメインロジック -->
-  <script src="gtfs_data.js?v=20261001"></script>
-  <script src="app.js?v=20261018"></script>
+  <script src="gtfs_data.js?v=20261101"></script>
+  <script src="app.js?v=20261113"></script>
 </body>
 </html>

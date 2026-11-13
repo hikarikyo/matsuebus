@@ -49,31 +49,68 @@ function fetchBuffer(url) {
  */
 async function findLatestGtfsZipUrl() {
   const html = (await fetchBuffer(OPENDATA_PAGE_URL)).toString('utf8');
-  const regex = /<a[^>]+href=["'](https?:\/\/matsue-bus\.jp\/wp-content\/uploads\/[^"']+\.zip)["'][^>]*>([^<]+)<\/a>/i;
-  const match = html.match(regex);
-  if (!match) {
+  // 公開先ドメインが matsue-bus.jp / matsuekk.rgr.jp 等に変更されても検出できるよう柔軟にマッチさせる
+  const regex = /<a[^>]+href=["']((?:https?:\/\/[^"']+)?\/wp-content\/uploads\/[^"']+\.zip)["'][^>]*>([\s\S]*?)<\/a>/gi;
+  const candidates = [];
+  let match;
+  while ((match = regex.exec(html)) !== null) {
+    const zipUrl = new URL(match[1].trim(), OPENDATA_PAGE_URL).toString();
+    const label = match[2].replace(/<[^>]+>/g, '').trim();
+    candidates.push({ zipUrl, label });
+  }
+  if (candidates.length === 0) {
     throw new Error('オープンデータページからGTFS ZIPのリンクを検出できませんでした。');
   }
-  return {
-    zipUrl: match[1].trim(),
-    label: match[2].trim()
-  };
+  const preferred = candidates.find(c => /改正|GTFS/i.test(c.label)) || candidates[0];
+  return preferred;
 }
 
 /**
- * シンプルなCSVパーサー（BOM除去・行分割・ヘッダーマッピング）
+ * 1行のCSV文字列をフィールド配列に分割する（ダブルクォート内のカンマに対応）
+ * @param {string} line CSVの1行文字列
+ * @returns {string[]} フィールド配列
+ */
+function splitCSVLine(line) {
+  if (!line.includes('"')) {
+    return line.split(',').map(col => col.trim());
+  }
+  const cols = [];
+  let current = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        current += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+    } else if (ch === ',' && !inQuotes) {
+      cols.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  cols.push(current.trim());
+  return cols;
+}
+
+/**
+ * シンプルなCSVパーサー（BOM除去・行分割・クォート対応・ヘッダーマッピング）
  * @param {string} text CSV文字列
  * @returns {Array<Object<string, string>>} パース結果配列
  */
 function parseCSV(text) {
   const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/).filter(l => l.trim() !== '');
   if (lines.length === 0) return [];
-  const headers = lines[0].split(',').map(h => h.trim());
+  const headers = splitCSVLine(lines[0]);
   return lines.slice(1).map(line => {
-    const cols = line.split(',');
+    const cols = splitCSVLine(line);
     const obj = {};
     headers.forEach((h, i) => {
-      obj[h] = (cols[i] || '').trim();
+      obj[h] = cols[i] || '';
     });
     return obj;
   });
