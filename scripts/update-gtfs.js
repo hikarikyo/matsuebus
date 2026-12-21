@@ -3,52 +3,149 @@
  * アプリケーション用の事前パース済みデータ (gtfs_data.js) を生成するスクリプト。
  *
  * 使い方:
- *   node scripts/update-gtfs.js               # Webから最新ZIPを自動検出・ダウンロードして更新
+ *   node scripts/update-gtfs.js               # Webから現行有効な最新ZIPを自動検出・ダウンロードして更新
+ *   node scripts/update-gtfs.js --if-expired  # 現行データの有効期間 (end_date) が切れている場合のみ外部アクセスして更新
+ *   node scripts/update-gtfs.js --check       # 更新の有無のみを確認（ファイルは書き換えない）
+ *   node scripts/update-gtfs.js --latest      # 未来の先行公開ダイヤも含めて最上位のZIPを取得
+ *   node scripts/update-gtfs.js --force       # feed_info が同一でも強制的に再生成
  *   node scripts/update-gtfs.js <展開済フォルダ> # 指定したローカル展開済みGTFSフォルダから生成
  */
 
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const http = require('http');
 const https = require('https');
 const { execFileSync } = require('child_process');
 
 const OPENDATA_PAGE_URL = 'https://matsue-bus.jp/opendata';
+const USER_AGENT = 'MatsueBusNav-GTFS-Updater/1.0 (+https://github.com/hikarikyo/matsuebus)';
 const ROOT_DIR = path.resolve(__dirname, '..');
 const OUTPUT_JS_PATH = path.join(ROOT_DIR, 'gtfs_data.js');
 const INDEX_HTML_PATH = path.join(ROOT_DIR, 'index.html');
+const SW_JS_PATH = path.join(ROOT_DIR, 'sw.js');
+const MAX_REDIRECTS = 5;
+const REQUEST_TIMEOUT_MS = 30000;
 
 /**
- * 指定されたURLからバイナリまたはテキストを取得する
+ * 指定されたURLからバイナリまたはテキストを取得する（リダイレクト・タイムアウト・User-Agent対応）
  * @param {string} url 取得先URL
- * @returns {Promise<Buffer>} レスポンスバッファ
+ * @param {number} redirectCount 現在のリダイレクト回数
+ * @returns {Promise<{ buffer: Buffer, headers: object }>} レスポンスバッファとヘッダ
  */
-function fetchBuffer(url) {
+function fetchWithHeaders(url, redirectCount = 0) {
   return new Promise((resolve, reject) => {
-    https.get(url, (res) => {
+    if (redirectCount > MAX_REDIRECTS) {
+      reject(new Error(`リダイレクト回数が上限を超えました (${url})`));
+      return;
+    }
+    const client = url.startsWith('http://') ? http : https;
+    const req = client.get(url, { headers: { 'User-Agent': USER_AGENT } }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        res.resume();
         const redirectUrl = new URL(res.headers.location, url).toString();
-        resolve(fetchBuffer(redirectUrl));
+        resolve(fetchWithHeaders(redirectUrl, redirectCount + 1));
         return;
       }
       if (res.statusCode !== 200) {
+        res.resume();
         reject(new Error(`HTTPエラー: ${res.statusCode} (${url})`));
         return;
       }
       const chunks = [];
       res.on('data', chunk => chunks.push(chunk));
-      res.on('end', () => resolve(Buffer.concat(chunks)));
+      res.on('end', () => resolve({ buffer: Buffer.concat(chunks), headers: res.headers }));
       res.on('error', reject);
-    }).on('error', reject);
+    });
+    req.setTimeout(REQUEST_TIMEOUT_MS, () => {
+      req.destroy(new Error(`タイムアウトしました (${url})`));
+    });
+    req.on('error', reject);
   });
 }
 
 /**
- * 松江市交通局オープンデータページから最新のGTFS ZIPファイルのURLとラベルを抽出する
- * @returns {Promise<{ zipUrl: string, label: string }>}
+ * 指定されたURLに HEAD リクエストを送り、更新確認用ヘッダのみを取得する
+ * @param {string} url 確認先URL
+ * @param {number} redirectCount 現在のリダイレクト回数
+ * @returns {Promise<object | null>} レスポンスヘッダ（HEAD非対応時はnull）
  */
-async function findLatestGtfsZipUrl() {
-  const html = (await fetchBuffer(OPENDATA_PAGE_URL)).toString('utf8');
+function fetchHeadHeaders(url, redirectCount = 0) {
+  return new Promise((resolve) => {
+    if (redirectCount > MAX_REDIRECTS) {
+      resolve(null);
+      return;
+    }
+    const client = url.startsWith('http://') ? http : https;
+    const req = client.request(url, { method: 'HEAD', headers: { 'User-Agent': USER_AGENT } }, (res) => {
+      res.resume();
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        const redirectUrl = new URL(res.headers.location, url).toString();
+        resolve(fetchHeadHeaders(redirectUrl, redirectCount + 1));
+        return;
+      }
+      if (res.statusCode !== 200) {
+        resolve(null);
+        return;
+      }
+      resolve(res.headers);
+    });
+    req.setTimeout(REQUEST_TIMEOUT_MS, () => {
+      req.destroy();
+      resolve(null);
+    });
+    req.on('error', () => resolve(null));
+    req.end();
+  });
+}
+
+/**
+ * 日本時間 (JST) の本日日付を YYYYMMDD 形式で取得する
+ * @returns {string}
+ */
+function getTodayJstYmd() {
+  const jst = new Date(Date.now() + 9 * 60 * 60 * 1000);
+  const y = jst.getUTCFullYear();
+  const m = String(jst.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(jst.getUTCDate()).padStart(2, '0');
+  return `${y}${m}${d}`;
+}
+
+/**
+ * リンクラベルから改正日 (YYYYMMDD) を抽出する
+ * @param {string} label リンク文字列（例: 2026年11月1日改正データ）
+ * @returns {string|null}
+ */
+function parseEffectiveDateFromLabel(label) {
+  const m = String(label || '').match(/(\d{4})年(\d{1,2})月(\d{1,2})日/);
+  if (!m) return null;
+  return `${m[1]}${m[2].padStart(2, '0')}${m[3].padStart(2, '0')}`;
+}
+
+/**
+ * 既存の gtfs_data.js から現在の feed_info を読み取る
+ * @returns {{ start_date?: string, end_date?: string, version?: string } | null}
+ */
+function readCurrentFeedInfo() {
+  if (!fs.existsSync(OUTPUT_JS_PATH)) return null;
+  try {
+    const head = fs.readFileSync(OUTPUT_JS_PATH, 'utf8').slice(0, 512);
+    const m = head.match(/"feed_info":(\{[^}]*\})/);
+    if (!m) return null;
+    return JSON.parse(m[1]);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 松江市交通局オープンデータページから最新のGTFS ZIPファイルのURLとラベルを抽出する
+ * @param {boolean} allowFuture 未来の先行公開ダイヤも対象にするか
+ * @returns {Promise<{ zipUrl: string, label: string, effectiveDate: string | null }>}
+ */
+async function findLatestGtfsZipUrl(allowFuture = false) {
+  const { buffer } = await fetchWithHeaders(OPENDATA_PAGE_URL);
+  const html = buffer.toString('utf8');
   // 公開先ドメインが matsue-bus.jp / matsuekk.rgr.jp 等に変更されても検出できるよう柔軟にマッチさせる
   const regex = /<a[^>]+href=["']((?:https?:\/\/[^"']+)?\/wp-content\/uploads\/[^"']+\.zip)["'][^>]*>([\s\S]*?)<\/a>/gi;
   const candidates = [];
@@ -56,13 +153,28 @@ async function findLatestGtfsZipUrl() {
   while ((match = regex.exec(html)) !== null) {
     const zipUrl = new URL(match[1].trim(), OPENDATA_PAGE_URL).toString();
     const label = match[2].replace(/<[^>]+>/g, '').trim();
-    candidates.push({ zipUrl, label });
+    const effectiveDate = parseEffectiveDateFromLabel(label);
+    candidates.push({ zipUrl, label, effectiveDate });
   }
   if (candidates.length === 0) {
     throw new Error('オープンデータページからGTFS ZIPのリンクを検出できませんでした。');
   }
-  const preferred = candidates.find(c => /改正|GTFS/i.test(c.label)) || candidates[0];
-  return preferred;
+
+  const gtfsCandidates = candidates.filter(c => /改正|GTFS/i.test(c.label));
+  const pool = gtfsCandidates.length > 0 ? gtfsCandidates : candidates;
+
+  if (!allowFuture) {
+    const todayJst = getTodayJstYmd();
+    // すでに改正日を迎えているデータのうち最新のものを優先（先行公開の未来ダイヤで現行期間外になるのを防ぐ）
+    const activeCandidates = pool
+      .filter(c => c.effectiveDate && c.effectiveDate <= todayJst)
+      .sort((a, b) => b.effectiveDate.localeCompare(a.effectiveDate));
+    if (activeCandidates.length > 0) {
+      return activeCandidates[0];
+    }
+  }
+
+  return pool[0];
 }
 
 /**
@@ -277,10 +389,12 @@ function buildGTFSData(dir) {
 function extractZip(zipPath, destDir) {
   fs.mkdirSync(destDir, { recursive: true });
   if (process.platform === 'win32') {
+    const escapedZip = zipPath.replace(/'/g, "''");
+    const escapedDest = destDir.replace(/'/g, "''");
     execFileSync('powershell.exe', [
       '-NoProfile',
       '-Command',
-      `Expand-Archive -Path '${zipPath}' -DestinationPath '${destDir}' -Force`
+      `Expand-Archive -Path '${escapedZip}' -DestinationPath '${escapedDest}' -Force`
     ]);
   } else {
     execFileSync('unzip', ['-o', '-q', zipPath, '-d', destDir]);
@@ -304,33 +418,103 @@ function formatJapaneseDate(ymd) {
  * メイン実行処理
  */
 async function main() {
-  const argPath = process.argv[2];
+  const args = process.argv.slice(2);
+  const isCheckOnly = args.includes('--check');
+  const ifExpiredOnly = args.includes('--if-expired');
+  const allowFuture = args.includes('--latest');
+  const forceWrite = args.includes('--force');
+  const argPath = args.find(a => !a.startsWith('--'));
+
   let tempDir = null;
   let targetDir = null;
+  let fetchedSourceMeta = null;
 
   try {
+    const currentInfo = readCurrentFeedInfo();
+
+    // --if-expired 指定時は、ローカルデータの有効期間内であれば外部サーバーへ一切アクセスせず終了する
+    if (ifExpiredOnly && !forceWrite && currentInfo && currentInfo.end_date) {
+      const todayJst = getTodayJstYmd();
+      if (todayJst <= currentInfo.end_date) {
+        console.log(`現在のGTFSデータは有効期間内（〜${currentInfo.end_date}、本日: ${todayJst}）のため、外部確認をスキップしました。`);
+        return;
+      }
+      console.log(`現在のGTFSデータの有効期間（〜${currentInfo.end_date}）が終了したため、最新データを確認します。`);
+    }
+
     if (argPath && fs.existsSync(argPath) && fs.statSync(argPath).isDirectory()) {
       console.log(`ローカルディレクトリからGTFSを読み込みます: ${argPath}`);
       targetDir = argPath;
     } else {
+      const { zipUrl, label, effectiveDate } = await findLatestGtfsZipUrl(allowFuture);
+      console.log(`対象GTFSデータを検出しました: ${label} (${zipUrl})`);
+
+      // ZIP本体をダウンロードする前に、URLおよびHEADヘッダで更新有無を軽量チェックする
+      if (!forceWrite && currentInfo) {
+        const isSameUrl = currentInfo.source_url && currentInfo.source_url === zipUrl;
+        const isLegacySameDate = !currentInfo.source_url && effectiveDate && currentInfo.start_date === effectiveDate;
+
+        if (isSameUrl || isLegacySameDate) {
+          const headHeaders = await fetchHeadHeaders(zipUrl);
+          const remoteEtag = headHeaders?.etag || '';
+          const remoteLastMod = headHeaders?.['last-modified'] || '';
+
+          const headerUnchanged =
+            isLegacySameDate ||
+            ((!currentInfo.source_etag || !remoteEtag || currentInfo.source_etag === remoteEtag) &&
+             (!currentInfo.source_last_modified || !remoteLastMod || currentInfo.source_last_modified === remoteLastMod));
+
+          if (headerUnchanged) {
+            console.log(`変更なしのためZIPダウンロードをスキップしました (期間: ${currentInfo.start_date}〜${currentInfo.end_date})`);
+            return;
+          }
+        }
+      }
+
+      if (isCheckOnly) {
+        console.log('新しいGTFSデータの公開を検知しました（--check のためダウンロードはスキップします）。');
+        console.log(`  現在: ${currentInfo ? `${currentInfo.version} (${currentInfo.start_date}〜${currentInfo.end_date})` : 'なし'}`);
+        console.log(`  最新候補: ${label} (${zipUrl})`);
+        return;
+      }
+
       tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'matsue-gtfs-'));
       const zipPath = path.join(tempDir, 'gtfs.zip');
       const extractDir = path.join(tempDir, 'extracted');
 
-      const { zipUrl, label } = await findLatestGtfsZipUrl();
-      console.log(`最新GTFSデータを検出しました: ${label} (${zipUrl})`);
-      const buf = await fetchBuffer(zipUrl);
+      const { buffer: buf, headers: zipHeaders } = await fetchWithHeaders(zipUrl);
+      fetchedSourceMeta = {
+        source_url: zipUrl,
+        source_etag: zipHeaders?.etag || '',
+        source_last_modified: zipHeaders?.['last-modified'] || ''
+      };
       fs.writeFileSync(zipPath, buf);
       extractZip(zipPath, extractDir);
       targetDir = extractDir;
     }
 
     const gtfsData = buildGTFSData(targetDir);
+    if (fetchedSourceMeta) {
+      gtfsData.feed_info = { ...gtfsData.feed_info, ...fetchedSourceMeta };
+    }
+
+    const isSameFeed =
+      currentInfo &&
+      currentInfo.start_date === gtfsData.feed_info.start_date &&
+      currentInfo.end_date === gtfsData.feed_info.end_date &&
+      currentInfo.version === gtfsData.feed_info.version;
+
+    if (isSameFeed && !forceWrite) {
+      console.log(`GTFSデータは既に最新のため更新をスキップしました (version: ${gtfsData.feed_info.version})。強制再生成するには --force を指定してください。`);
+      return;
+    }
+
     const jsContent = `// 松江・出雲バスナビ - 事前パース済みGTFSデータ\nwindow.GTFS_DATA = ${JSON.stringify(gtfsData)};\n`;
     fs.writeFileSync(OUTPUT_JS_PATH, jsContent, 'utf8');
 
     console.log(`gtfs_data.js を出力しました (${(Buffer.byteLength(jsContent) / 1024 / 1024).toFixed(2)} MB)`);
     console.log(`  有効期間: ${gtfsData.feed_info.start_date} 〜 ${gtfsData.feed_info.end_date}`);
+    console.log(`  バージョン: ${gtfsData.feed_info.version}`);
     console.log(`  停留所標柱数: ${gtfsData.stops.length}`);
     console.log(`  路線数: ${Object.keys(gtfsData.routes).length}`);
     console.log(`  便数: ${Object.keys(gtfsData.trips).length}`);
@@ -345,6 +529,20 @@ async function main() {
       html = html.replace(/gtfs_data\.js(\?v=[^"']*)?/g, `gtfs_data.js?v=${gtfsData.feed_info.start_date}`);
       fs.writeFileSync(INDEX_HTML_PATH, html, 'utf8');
       console.log(`index.html のダイヤ表記を「${jpDate}改正ダイヤに対応」に更新しました。`);
+    }
+
+    // sw.js のキャッシュバージョンも自動更新し、PWAキャッシュを確実に最新化
+    if (gtfsData.feed_info.start_date && fs.existsSync(SW_JS_PATH)) {
+      const cacheSuffix = gtfsData.feed_info.version
+        ? gtfsData.feed_info.version.replace(/[^a-zA-Z0-9_-]/g, '')
+        : gtfsData.feed_info.start_date;
+      let sw = fs.readFileSync(SW_JS_PATH, 'utf8');
+      sw = sw.replace(
+        /const CACHE_NAME = ['"][^'"]+['"];/,
+        `const CACHE_NAME = 'matsue-bus-nav-v${cacheSuffix}';`
+      );
+      fs.writeFileSync(SW_JS_PATH, sw, 'utf8');
+      console.log(`sw.js の CACHE_NAME を matsue-bus-nav-v${cacheSuffix} に更新しました。`);
     }
   } finally {
     if (tempDir && fs.existsSync(tempDir)) {

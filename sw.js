@@ -3,7 +3,7 @@
  * オフラインキャッシュとネットワーク優先更新（Network-First with Cache Fallback）を提供します。
  */
 
-const CACHE_NAME = 'matsue-bus-nav-v20261113';
+const CACHE_NAME = 'matsue-bus-nav-v20261220';
 const CORE_ASSETS = [
   './',
   './index.html',

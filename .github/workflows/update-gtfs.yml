@@ -1,0 +1,59 @@
+name: Update GTFS Data
+
+on:
+  schedule:
+    # 毎月1日および毎週月曜の朝 (JST 09:00 / UTC 00:00) にローカルの有効期限を確認
+    # ※ --if-expired により、有効期間内は松江市サーバーへ一切アクセスせず即終了します
+    - cron: '0 0 1 * *'
+    - cron: '0 0 * * 1'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: '同一バージョンでも強制再生成する (--force)'
+        type: boolean
+        default: false
+      latest:
+        description: '未来の先行公開ダイヤも含めて取得する (--latest)'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  update-gtfs:
+    runs-on: ubuntu-latest
+    steps:
+      - name: リポジトリのチェックアウト
+        uses: actions/checkout@v4
+
+      - name: Node.js のセットアップ
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: 最新GTFSデータの取得・変換
+        run: |
+          ARGS=""
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            ARGS="$ARGS --if-expired"
+          fi
+          if [ "${{ inputs.force }}" = "true" ]; then
+            ARGS="$ARGS --force"
+          fi
+          if [ "${{ inputs.latest }}" = "true" ]; then
+            ARGS="$ARGS --latest"
+          fi
+          node scripts/update-gtfs.js $ARGS
+
+      - name: 変更がある場合はコミット＆プッシュ
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -n "$(git status --porcelain gtfs_data.js index.html sw.js)" ]; then
+            git add gtfs_data.js index.html sw.js
+            git commit -m "chore(data): 最新GTFSオープンデータの自動反映"
+            git push
+          else
+            echo "GTFSデータに変更はありません。"
+          fi
