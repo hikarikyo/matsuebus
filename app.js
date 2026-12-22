@@ -8,7 +8,7 @@
   'use strict';
 
   // 起動バージョン（ダイヤ情報はGTFS読込後に動的出力）
-  const APP_VERSION = 'v20261220';
+  const APP_VERSION = 'v20261222';
 
   // ===== 定数とストレージキー =====
   const STORAGE_KEY_COLOR_SCHEME = 'color-scheme';
@@ -139,6 +139,22 @@
   let toastTimer = null;
   let countdownInterval = null;
 
+  // ===== リアルタイム運行情報 & 道路混雑予測の状態 =====
+  const realtimeState = {
+    enabled: false,
+    authEnabled: false,
+    loading: false,
+    ok: false,
+    isStale: false,
+    feedTimestampMs: null,
+    activeBusCount: 0,
+    trips: {},
+    alerts: [],
+    hotspots: [],
+    lastTripRequests: [],
+    requestSeq: 0
+  };
+
   // ===== DOMセレクタ補助 =====
   const $ = selector => document.querySelector(selector);
   const $$ = selector => document.querySelectorAll(selector);
@@ -261,6 +277,304 @@
   function formatDateSlash(dateStr) {
     if (!dateStr || dateStr.length !== 8) return dateStr || '';
     return `${dateStr.substring(0, 4)}/${dateStr.substring(4, 6)}/${dateStr.substring(6, 8)}`;
+  }
+
+  /**
+   * 基準秒数に遅延秒数を加算した HH:MM 文字列を返す
+   */
+  function formatAdjustedHHMM(baseSecs, delaySecs) {
+    const total = Math.max(0, Math.round(baseSecs + delaySecs));
+    const hours = Math.floor(total / 3600);
+    const mins = Math.floor((total % 3600) / 60);
+    return `${String(hours).padStart(2, '0')}:${String(mins).padStart(2, '0')}`;
+  }
+
+  /**
+   * Epochミリ秒を HH:MM:SS（ローカル時刻）に整形する
+   */
+  function formatClockHMS(epochMs) {
+    if (!epochMs) return '';
+    const d = new Date(epochMs);
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
+  }
+
+  /**
+   * 遅延秒数を分かりやすい分表記に変換する
+   */
+  function formatDelayMins(delaySecs) {
+    const mins = Math.round(delaySecs / 60);
+    if (mins === 0) return '定刻';
+    return mins > 0 ? `+${mins}分遅れ` : `${mins}分早着`;
+  }
+
+  /**
+   * リアルタイムクエリのキーを生成する
+   */
+  function buildRtKey(tripId, boardStopId, alightStopId = '') {
+    return alightStopId ? `${tripId}|${boardStopId}|${alightStopId}` : `${tripId}|${boardStopId}`;
+  }
+
+  /**
+   * 1便分のリアルタイム・道路混雑予測バッジHTMLを生成する（公式情報と独自予測を明確に区別）
+   */
+  function buildRealtimeBadgesHtml(rt, baseDepartureSecs = null, compact = false) {
+    if (!rt || realtimeState.isStale || !realtimeState.ok) return '';
+
+    const badges = [];
+    if (rt.isCanceled) {
+      badges.push('<span class="rt-badge rt-badge-heavy">🚫 運休（公式）</span>');
+    } else if (rt.officialDelaySecs != null) {
+      const mins = Math.round(rt.officialDelaySecs / 60);
+      if (mins <= 0) {
+        badges.push('<span class="rt-badge rt-badge-ontime">🟢 定刻（公式）</span>');
+      } else {
+        const cls = mins >= 5 ? 'rt-badge-heavy' : 'rt-badge-delay';
+        const eta = baseDepartureSecs != null ? ` → ${formatAdjustedHHMM(baseDepartureSecs, rt.officialDelaySecs)}` : '';
+        badges.push(`<span class="rt-badge ${cls}">🟠 +${mins}分遅れ${eta}</span>`);
+      }
+    }
+
+    if (rt.vehicle && rt.vehicle.stopName && !rt.isCanceled) {
+      badges.push(`<span class="rt-badge rt-badge-vehicle">🚌 ${escapeHtml(rt.vehicle.stopName)} ${escapeHtml(rt.vehicle.statusLabel)}</span>`);
+    }
+
+    if (rt.predictedDelaySecs != null && !rt.isCanceled) {
+      const predMins = Math.max(1, Math.round(rt.predictedDelaySecs / 60));
+      const eta = baseDepartureSecs != null ? ` → 約${formatAdjustedHHMM(baseDepartureSecs, rt.predictedDelaySecs)}` : '';
+      const confLabel = rt.confidence === 'high' ? '高' : (rt.confidence === 'medium' ? '中' : '参考');
+      badges.push(`<span class="rt-badge rt-badge-predicted" title="${escapeHtml(rt.congestionReason || '他バスの走行状況に基づく独自予測')}">🔮 混雑予測 約+${predMins}分${eta}（信頼度:${confLabel}）</span>`);
+    }
+
+    if (rt.rideAddedDelaySecs && rt.rideAddedDelaySecs >= 60 && !rt.isCanceled) {
+      const rideMins = Math.round(rt.rideAddedDelaySecs / 60);
+      badges.push(`<span class="rt-badge rt-badge-predicted" title="${escapeHtml(rt.rideCongestionReason || '')}">🚗 乗車区間混雑 +約${rideMins}分予測</span>`);
+    }
+
+    if (badges.length === 0) return '';
+
+    const reasonHtml = (!compact && rt.congestionReason)
+      ? `<div class="rt-prediction-reason">※独自予測: ${escapeHtml(rt.congestionReason)}</div>`
+      : '';
+
+    return `<div class="rt-badges-row">${badges.join('')}</div>${reasonHtml}`;
+  }
+
+  /**
+   * リアルタイム状況バー・運行アラート・道路混雑ホットスポットを描画する
+   */
+  function renderRealtimePanels() {
+    const statusPanel = $('#rt-status-panel');
+    const alertsBanner = $('#rt-alerts-banner');
+    const hotspotsPanel = $('#rt-hotspots-panel');
+
+    if (!realtimeState.enabled && !realtimeState.authEnabled) {
+      statusPanel?.classList.add('hidden');
+      alertsBanner?.classList.add('hidden');
+      hotspotsPanel?.classList.add('hidden');
+      return;
+    }
+
+    if (statusPanel) {
+      statusPanel.classList.remove('hidden');
+      let dotClass = '';
+      let statusLabel = '';
+      let metaText = '';
+
+      if (!realtimeState.enabled) {
+        dotClass = 'is-stale';
+        statusLabel = '時刻表モード（リアルタイム未接続）';
+      } else if (realtimeState.loading) {
+        dotClass = 'is-loading';
+        statusLabel = 'リアルタイム運行情報・道路混雑を取得中...';
+      } else if (realtimeState.ok && !realtimeState.isStale) {
+        const timeStr = formatClockHMS(realtimeState.feedTimestampMs);
+        statusLabel = `リアルタイム運行情報・混雑予測 反映中（${timeStr} 時点）`;
+        metaText = `走行中の観測バス ${realtimeState.activeBusCount}台`;
+      } else if (realtimeState.feedTimestampMs) {
+        dotClass = 'is-stale';
+        statusLabel = 'リアルタイム情報の鮮度切れ／取得失敗のため定刻を表示中';
+      } else {
+        dotClass = 'is-stale';
+        statusLabel = 'バス停または経路を検索すると最新の運行状況・混雑予測を取得します';
+      }
+
+      statusPanel.innerHTML = `
+        <div class="rt-status-bar">
+          <div class="rt-status-left">
+            <span class="rt-live-dot ${dotClass}" aria-hidden="true"></span>
+            <strong>${escapeHtml(statusLabel)}</strong>
+            ${metaText ? `<span class="rt-status-meta">${escapeHtml(metaText)}</span>` : ''}
+          </div>
+          <div class="rt-status-actions">
+            ${realtimeState.enabled ? `
+              <button type="button" id="btn-rt-refresh" class="rt-refresh-btn" ${realtimeState.loading ? 'disabled' : ''}>
+                <span aria-hidden="true">🔄</span><span>更新</span>
+              </button>` : ''}
+            ${realtimeState.authEnabled ? `
+              <form method="POST" action="/auth/logout" style="margin:0;">
+                <button type="submit" class="rt-logout-btn">ログアウト</button>
+              </form>` : ''}
+          </div>
+        </div>`;
+
+      statusPanel.querySelector('#btn-rt-refresh')?.addEventListener('click', () => {
+        requestRealtimeUpdate(realtimeState.lastTripRequests, { forceRefresh: true });
+      });
+    }
+
+    // 運行アラート（Alert フィード）
+    if (alertsBanner) {
+      if (realtimeState.ok && !realtimeState.isStale && realtimeState.alerts.length > 0) {
+        alertsBanner.classList.remove('hidden');
+        alertsBanner.innerHTML = realtimeState.alerts.map(al => `
+          <div class="rt-alert-card" role="status">
+            <span aria-hidden="true">📢</span>
+            <div>
+              ${al.headerText ? `<div class="rt-alert-title">${escapeHtml(al.headerText)}</div>` : ''}
+              ${al.descriptionText ? `<div class="rt-alert-desc">${escapeHtml(al.descriptionText)}</div>` : ''}
+            </div>
+          </div>`).join('');
+      } else {
+        alertsBanner.classList.add('hidden');
+        alertsBanner.innerHTML = '';
+      }
+    }
+
+    // 松江市内 道路混雑ホットスポット（他バス走行実績より）
+    if (hotspotsPanel) {
+      if (realtimeState.ok && !realtimeState.isStale && realtimeState.hotspots.length > 0) {
+        hotspotsPanel.classList.remove('hidden');
+        const itemsHtml = realtimeState.hotspots.map(hs => {
+          const delayBadge = hs.medianDeltaSecs && hs.medianDeltaSecs >= 60
+            ? `区間 +約${Math.round(hs.medianDeltaSecs / 60)}分増`
+            : (hs.medianAreaDelaySecs ? `通過バス中央 +約${Math.round(hs.medianAreaDelaySecs / 60)}分遅れ` : '混雑傾向');
+          return `
+            <div class="rt-hotspot-item">
+              <span class="rt-hotspot-road">${hs.severity === 'high' ? '🔴' : '🟠'} ${escapeHtml(hs.fromName)} → ${escapeHtml(hs.toName)}</span>
+              <span class="rt-hotspot-note">${escapeHtml(delayBadge)}（${hs.busCount}台観測）</span>
+            </div>`;
+        }).join('');
+
+        hotspotsPanel.innerHTML = `
+          <details class="rt-hotspots-details">
+            <summary class="rt-hotspots-summary">
+              <span>🚗 現在の道路混雑エリア（走行中バス実績より・${realtimeState.hotspots.length}区間）</span>
+              <span style="font-size:0.72rem; color:var(--text-muted);">タップで表示</span>
+            </summary>
+            <div class="rt-hotspots-list">
+              ${itemsHtml}
+              <div class="rt-hotspot-note">※走行中の松江市営バス・一畑バスの現在遅延から独自推定した参考情報です。</div>
+            </div>
+          </details>`;
+      } else {
+        hotspotsPanel.classList.add('hidden');
+        hotspotsPanel.innerHTML = '';
+      }
+    }
+  }
+
+  /**
+   * DOM 上の各便スロットへリアルタイム・混雑予測バッジを差分反映する（開いている詳細DOMを破壊しない）
+   */
+  function applyRealtimeBadgesToDom() {
+    document.querySelectorAll('[data-rt-key]').forEach(slot => {
+      const key = slot.dataset.rtKey;
+      const baseSecs = slot.dataset.baseSecs ? parseInt(slot.dataset.baseSecs, 10) : null;
+      const compact = slot.dataset.rtCompact === 'true';
+      const rt = (realtimeState.ok && !realtimeState.isStale) ? realtimeState.trips[key] : null;
+      slot.innerHTML = buildRealtimeBadgesHtml(rt, Number.isFinite(baseSecs) ? baseSecs : null, compact);
+    });
+  }
+
+  /**
+   * 画面表示中の便リストに対するリアルタイム運行情報・混雑予測をユーザートリガーで取得する
+   */
+  async function requestRealtimeUpdate(tripRequests, { forceRefresh = false } = {}) {
+    if (!realtimeState.enabled) return;
+
+    const normalizedReqs = Array.isArray(tripRequests) ? tripRequests.slice(0, 40) : [];
+    realtimeState.lastTripRequests = normalizedReqs;
+    realtimeState.loading = true;
+    const seq = ++realtimeState.requestSeq;
+    renderRealtimePanels();
+
+    try {
+      const res = await fetch('/api/gtfs-rt/query', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        cache: 'no-store',
+        body: JSON.stringify({
+          forceRefresh,
+          tripRequests: normalizedReqs
+        })
+      });
+
+      if (res.status === 401) {
+        window.location.href = '/login';
+        return;
+      }
+
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+
+      const data = await res.json();
+      if (seq !== realtimeState.requestSeq) return; // より新しいリクエストを優先
+
+      realtimeState.loading = false;
+      realtimeState.ok = Boolean(data.ok);
+      realtimeState.isStale = Boolean(data.isStale);
+      realtimeState.feedTimestampMs = data.feedTimestampMs || data.fetchedAtMs || Date.now();
+      realtimeState.activeBusCount = data.activeBusCount || 0;
+      realtimeState.trips = (data.ok && !data.isStale && data.trips) ? data.trips : {};
+      realtimeState.alerts = (data.ok && !data.isStale && Array.isArray(data.alerts)) ? data.alerts : [];
+      realtimeState.hotspots = (data.ok && !data.isStale && Array.isArray(data.hotspots)) ? data.hotspots : [];
+
+      renderRealtimePanels();
+      applyRealtimeBadgesToDom();
+      if (forceRefresh && realtimeState.ok && !realtimeState.isStale) {
+        showToast('リアルタイム運行情報を更新しました');
+      }
+    } catch {
+      if (seq !== realtimeState.requestSeq) return;
+      realtimeState.loading = false;
+      realtimeState.ok = false;
+      realtimeState.isStale = true;
+      realtimeState.trips = {};
+      realtimeState.alerts = [];
+      realtimeState.hotspots = [];
+      renderRealtimePanels();
+      applyRealtimeBadgesToDom();
+    }
+  }
+
+  /**
+   * サーバーのリアルタイム対応設定を初期確認する（静的ホスティング環境でも安全にフォールバック）
+   */
+  async function initRealtimeConfig() {
+    if (location.protocol !== 'http:' && location.protocol !== 'https:') return;
+    try {
+      const res = await fetch('/api/config', { credentials: 'same-origin', cache: 'no-store' });
+      if (!res.ok) return;
+      const cfg = await res.json();
+      realtimeState.enabled = Boolean(cfg.realtimeEnabled);
+      realtimeState.authEnabled = Boolean(cfg.authEnabled);
+      if (cfg.contactUrl) {
+        const contactLink = $('#footer-contact-link');
+        if (contactLink) contactLink.href = cfg.contactUrl;
+      }
+      renderRealtimePanels();
+
+      // 既に初期画面で時刻表または経路が表示されていれば初回リアルタイム取得を実行
+      if (realtimeState.enabled && realtimeState.lastTripRequests.length > 0) {
+        requestRealtimeUpdate(realtimeState.lastTripRequests);
+      } else if (realtimeState.enabled) {
+        requestRealtimeUpdate([]);
+      }
+    } catch {
+      // GitHub Pages 等の静的ホスティング環境では /api/config が無いため静かに静的モードで継続
+    }
   }
 
   /**
@@ -967,6 +1281,9 @@
     const badgeCol = dep.isIchibata ? 'var(--ichibata)' : 'var(--shiei)';
     const companyLabel = dep.isIchibata ? '一畑' : '市営';
 
+    const rtKey = buildRtKey(dep.trip_id, dep.stop_id);
+    const rtInitialHtml = isToday ? buildRealtimeBadgesHtml(realtimeState.trips[rtKey], dep.departure_secs, false) : '';
+
     return `
       <div class="dep-row-wrap">
         <div class="dep-row" data-trip-id="${escapeHtml(dep.trip_id)}" data-origin-stop-id="${escapeHtml(dep.stop_id)}" data-origin-seq="${escapeHtml(dep.stop_sequence)}" data-current-ids="${idsAttr}">
@@ -982,6 +1299,7 @@
                 ${dep.poleLabel ? `<span class="pole-badge">${escapeHtml(dep.poleLabel)}</span>` : ''}
               </div>
               <div class="dep-row-headsign">→ ${escapeHtml(dep.trip_headsign)}</div>
+              ${isToday ? `<div data-rt-key="${escapeHtml(rtKey)}" data-base-secs="${dep.departure_secs}">${rtInitialHtml}</div>` : ''}
             </div>
           </button>
           <div class="dep-row-actions">
@@ -1029,6 +1347,8 @@
 
     const cards = upcoming.map(dep => {
       const rem = formatRemaining(dep.departure_secs);
+      const rtKey = buildRtKey(dep.trip_id, dep.stop_id);
+      const rtInitialHtml = buildRealtimeBadgesHtml(realtimeState.trips[rtKey], dep.departure_secs, true);
       return `
         <div class="spotlight-item">
           <div class="spotlight-time-block">
@@ -1041,6 +1361,7 @@
               <span>${escapeHtml(dep.routeName)}</span>
               ${dep.poleLabel ? `<span class="pole-badge">${escapeHtml(dep.poleLabel)}</span>` : ''}
             </div>
+            <div data-rt-key="${escapeHtml(rtKey)}" data-base-secs="${dep.departure_secs}" data-rt-compact="true">${rtInitialHtml}</div>
           </div>
           <a href="${escapeHtml(dep.busLocUrl)}" target="_blank" rel="noopener" class="busloc-link" title="接近情報">📡</a>
         </div>`;
@@ -1308,6 +1629,19 @@
       </div>`;
 
     bindTimetableControlEvents(container, stopGroup);
+
+    // 本日の時刻表表示時はユーザートリガーでリアルタイム運行状況・混雑予測を取得
+    if (isToday && filteredDeps.length > 0) {
+      const nowSecs = currentTimeSecs();
+      const targetDeps = filteredDeps
+        .filter(d => d.departure_secs >= nowSecs - 600)
+        .slice(0, 30);
+      const reqList = targetDeps.map(d => ({ tripId: d.trip_id, boardStopId: d.stop_id }));
+      realtimeState.lastTripRequests = reqList;
+      if (realtimeState.enabled) {
+        requestRealtimeUpdate(reqList);
+      }
+    }
   }
 
   function setupFavStopButton(btn) {
@@ -1582,12 +1916,16 @@
     }, 40);
   }
 
-  function buildTransferCardsHtml(transferRoutes, fromGroup, toGroup) {
+  function buildTransferCardsHtml(transferRoutes, fromGroup, toGroup, isToday = false) {
     if (!transferRoutes || transferRoutes.length === 0) return '';
     const cards = transferRoutes.map(tr => {
       const totalMins = Math.round(tr.totalDurationSecs / 60);
       const currentIds = [...fromGroup.ids, ...tr.hubGroup.ids, ...toGroup.ids];
       const idsAttr = escapeHtml(JSON.stringify(currentIds));
+      const rtKey1 = buildRtKey(tr.leg1.trip_id, tr.leg1.from_stop_id, tr.leg1.to_stop_id);
+      const rtKey2 = buildRtKey(tr.leg2.trip_id, tr.leg2.from_stop_id, tr.leg2.to_stop_id);
+      const rtHtml1 = isToday ? buildRealtimeBadgesHtml(realtimeState.trips[rtKey1], tr.leg1.departure_secs, true) : '';
+      const rtHtml2 = isToday ? buildRealtimeBadgesHtml(realtimeState.trips[rtKey2], tr.leg2.departure_secs, true) : '';
 
       return `
         <div class="transfer-card" data-trip-id="${escapeHtml(tr.leg1.trip_id)}" data-leg2-trip-id="${escapeHtml(tr.leg2.trip_id)}" data-origin-stop-id="${escapeHtml(tr.leg1.from_stop_id)}" data-dest-stop-id="${escapeHtml(tr.leg1.to_stop_id)}" data-origin-seq="${escapeHtml(tr.leg1.from_seq)}" data-dest-seq="${escapeHtml(tr.leg1.to_seq)}" data-leg2-origin-stop-id="${escapeHtml(tr.leg2.from_stop_id)}" data-leg2-dest-stop-id="${escapeHtml(tr.leg2.to_stop_id)}" data-leg2-origin-seq="${escapeHtml(tr.leg2.from_seq)}" data-leg2-dest-seq="${escapeHtml(tr.leg2.to_seq)}" data-current-ids="${idsAttr}">
@@ -1607,6 +1945,7 @@
               <span style="font-weight:700;">${escapeHtml(tr.leg1.routeName)}</span>
               ${tr.leg1.fare != null ? `<span style="color:var(--text-muted); font-size:0.75rem;">(¥${tr.leg1.fare})</span>` : ''}
             </div>
+            ${isToday ? `<div data-rt-key="${escapeHtml(rtKey1)}" data-base-secs="${tr.leg1.departure_secs}" data-rt-compact="true">${rtHtml1}</div>` : ''}
             <div class="transfer-wait-row">
               🔄 <strong>${escapeHtml(tr.hubName)}</strong> で乗り継ぎ（待ち ${tr.waitMins}分）
             </div>
@@ -1616,6 +1955,7 @@
               <span style="font-weight:700;">${escapeHtml(tr.leg2.routeName)}</span>
               ${tr.leg2.fare != null ? `<span style="color:var(--text-muted); font-size:0.75rem;">(¥${tr.leg2.fare})</span>` : ''}
             </div>
+            ${isToday ? `<div data-rt-key="${escapeHtml(rtKey2)}" data-base-secs="${tr.leg2.departure_secs}" data-rt-compact="true">${rtHtml2}</div>` : ''}
           </button>
         </div>`;
     }).join('');
@@ -1670,6 +2010,8 @@
       const remaining = isToday ? formatRemaining(r.departure_secs) : null;
       const currentIds = [...fromGroup.ids, ...toGroup.ids];
       const idsAttr = escapeHtml(JSON.stringify(currentIds));
+      const rtKey = buildRtKey(r.trip_id, r.from_stop_id, r.to_stop_id);
+      const rtInitialHtml = isToday ? buildRealtimeBadgesHtml(realtimeState.trips[rtKey], r.departure_secs, false) : '';
 
       return `
         <div class="departure-card" data-trip-id="${escapeHtml(r.trip_id)}" data-origin-stop-id="${escapeHtml(r.from_stop_id)}" data-dest-stop-id="${escapeHtml(r.to_stop_id)}" data-origin-seq="${escapeHtml(r.from_seq)}" data-dest-seq="${escapeHtml(r.to_seq)}" data-current-ids="${idsAttr}">
@@ -1689,6 +2031,7 @@
                   ${remaining ? `<span class="dir-next-remaining" data-dep-secs="${r.departure_secs}">${remaining}</span>` : ''}
                 </div>
                 <div class="departure-headsign">→ ${escapeHtml(r.trip_headsign)}行</div>
+                ${isToday ? `<div data-rt-key="${escapeHtml(rtKey)}" data-base-secs="${r.departure_secs}">${rtInitialHtml}</div>` : ''}
               </div>
             </div>
           </button>
@@ -1703,7 +2046,7 @@
       ? `<button type="button" id="btn-route-show-more" class="show-more-btn">さらに表示（残り${remainingCount}件）</button>`
       : '';
 
-    const transferHtml = buildTransferCardsHtml(transferRoutes, fromGroup, toGroup);
+    const transferHtml = buildTransferCardsHtml(transferRoutes, fromGroup, toGroup, isToday);
 
     container.innerHTML = `
       <div class="results-header-bar">
@@ -1748,6 +2091,22 @@
     }
 
     container.querySelector('.share-url-btn')?.addEventListener('click', copyShareUrl);
+
+    // 本日の経路検索時は表示中の直通・乗換便のリアルタイム運行状況＆混雑予測を取得
+    if (isToday) {
+      const reqList = [];
+      visibleRoutes.forEach(r => {
+        reqList.push({ tripId: r.trip_id, boardStopId: r.from_stop_id, alightStopId: r.to_stop_id });
+      });
+      (transferRoutes || []).forEach(tr => {
+        reqList.push({ tripId: tr.leg1.trip_id, boardStopId: tr.leg1.from_stop_id, alightStopId: tr.leg1.to_stop_id });
+        reqList.push({ tripId: tr.leg2.trip_id, boardStopId: tr.leg2.from_stop_id, alightStopId: tr.leg2.to_stop_id });
+      });
+      realtimeState.lastTripRequests = reqList.slice(0, 40);
+      if (realtimeState.enabled && reqList.length > 0) {
+        requestRealtimeUpdate(reqList.slice(0, 40));
+      }
+    }
   }
 
   // ===== お気に入り一覧の描画 =====
@@ -2196,6 +2555,7 @@
         initTabsAndInputs();
         restoreStateFromUrl();
         startCountdownRefresh();
+        initRealtimeConfig();
         overlay.classList.add('fade-out');
       }, 30);
     } catch (err) {

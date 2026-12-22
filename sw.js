@@ -3,7 +3,7 @@
  * オフラインキャッシュとネットワーク優先更新（Network-First with Cache Fallback）を提供します。
  */
 
-const CACHE_NAME = 'matsue-bus-nav-v20261220';
+const CACHE_NAME = 'matsue-bus-nav-v20261222';
 const CORE_ASSETS = [
   './',
   './index.html',
@@ -40,6 +40,17 @@ self.addEventListener('activate', (event) => {
 // フェッチ時はネットワーク優先で最新データを取得し、オフライン時はキャッシュから応答
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
+
+  // API・認証・ヘルスチェックは常にネットワーク直結（キャッシュしない）
+  const reqUrl = new URL(event.request.url);
+  if (
+    reqUrl.pathname.startsWith('/api/') ||
+    reqUrl.pathname.startsWith('/auth/') ||
+    reqUrl.pathname === '/login' ||
+    reqUrl.pathname === '/healthz'
+  ) {
+    return;
+  }
 
   event.respondWith(
     fetch(event.request)

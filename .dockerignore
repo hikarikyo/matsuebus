@@ -1,0 +1,11 @@
+.git
+.github
+.env
+.env.*
+node_modules
+test
+scripts
+DEPLOY_CLOUD_RUN.md
+*.log
+.DS_Store
+Thumbs.db

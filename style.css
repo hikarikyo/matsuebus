@@ -2437,6 +2437,242 @@ body::after {
   text-underline-offset: 3px;
 }
 
+.footer-disclaimer {
+  margin-top: 0.55rem;
+  font-size: 0.72rem;
+  color: var(--text-muted);
+  line-height: 1.6;
+}
+
+/* --- リアルタイム運行情報 & プローブバス混雑予測 UI --- */
+.rt-status-panel,
+.rt-alerts-banner,
+.rt-hotspots-panel {
+  margin-bottom: 0.75rem;
+}
+
+.rt-status-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+  flex-wrap: wrap;
+  padding: 0.6rem 0.9rem;
+  border-radius: var(--radius-md);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-sm);
+  font-size: 0.8rem;
+}
+
+.rt-status-left {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  color: var(--text-secondary);
+}
+
+.rt-live-dot {
+  display: inline-block;
+  width: 0.55rem;
+  height: 0.55rem;
+  border-radius: 50%;
+  background: var(--teal);
+  flex-shrink: 0;
+}
+
+.rt-live-dot.is-stale {
+  background: var(--amber);
+}
+
+.rt-live-dot.is-loading {
+  background: var(--accent);
+}
+
+.rt-status-meta {
+  color: var(--text-muted);
+  font-size: 0.76rem;
+}
+
+.rt-status-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.rt-refresh-btn,
+.rt-logout-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  min-height: 32px;
+  padding: 0.25rem 0.65rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 0.76rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.rt-refresh-btn:hover,
+.rt-logout-btn:hover {
+  background: var(--accent-subtle);
+  border-color: var(--accent);
+}
+
+.rt-refresh-btn:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.rt-alert-card {
+  display: flex;
+  gap: 0.6rem;
+  align-items: flex-start;
+  padding: 0.7rem 0.9rem;
+  border-radius: var(--radius-md);
+  background: var(--rose-subtle);
+  border: 1px solid color-mix(in srgb, var(--rose) 35%, transparent);
+  color: var(--text-primary);
+  font-size: 0.82rem;
+  line-height: 1.5;
+}
+
+.rt-alert-card + .rt-alert-card {
+  margin-top: 0.45rem;
+}
+
+.rt-alert-title {
+  font-weight: 700;
+  color: var(--rose);
+}
+
+.rt-alert-desc {
+  margin-top: 0.2rem;
+  color: var(--text-secondary);
+  font-size: 0.78rem;
+}
+
+.rt-hotspots-details {
+  border-radius: var(--radius-md);
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+}
+
+.rt-hotspots-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding: 0.6rem 0.9rem;
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--amber);
+  cursor: pointer;
+  list-style: none;
+}
+
+.rt-hotspots-summary::-webkit-details-marker {
+  display: none;
+}
+
+.rt-hotspots-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  padding: 0 0.9rem 0.8rem;
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 0.65rem;
+}
+
+.rt-hotspot-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+}
+
+.rt-hotspot-road {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.rt-hotspot-note {
+  font-size: 0.73rem;
+  color: var(--text-muted);
+}
+
+/* --- 各便のリアルタイム・遅延予測バッジ（公式 vs 独自予測を明確区別） --- */
+.rt-badges-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem;
+  margin-top: 0.3rem;
+}
+
+.rt-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.22rem;
+  padding: 0.14rem 0.48rem;
+  border-radius: 999px;
+  font-size: 0.71rem;
+  font-weight: 700;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.rt-badge-ontime {
+  background: var(--teal-subtle);
+  color: var(--teal);
+}
+
+.rt-badge-delay {
+  background: var(--amber-subtle);
+  color: var(--amber);
+}
+
+.rt-badge-heavy {
+  background: var(--rose-subtle);
+  color: var(--rose);
+}
+
+.rt-badge-vehicle {
+  background: var(--accent-subtle);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.rt-badge-predicted {
+  background: color-mix(in srgb, var(--accent) 12%, var(--amber-subtle));
+  color: var(--amber);
+  border: 1px dashed color-mix(in srgb, var(--amber) 55%, transparent);
+}
+
+.rt-prediction-reason {
+  margin-top: 0.22rem;
+  font-size: 0.71rem;
+  color: var(--text-muted);
+  line-height: 1.4;
+}
+
+.rt-eta-inline {
+  font-size: 0.74rem;
+  font-weight: 700;
+  color: var(--amber);
+  margin-left: 0.25rem;
+}
+
 /* --- スクロールバー（レガシーWebKitフォールバック） --- */
 @supports not (scrollbar-color: auto) {
   ::-webkit-scrollbar {

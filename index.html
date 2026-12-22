@@ -23,7 +23,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+JP:wght@400;500;600;700&display=swap" />
-  <link rel="stylesheet" href="style.css?v=20261113" />
+  <link rel="stylesheet" href="style.css?v=20261222" />
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='24' fill='%231d4ed8'/><text x='50' y='72' font-size='60' text-anchor='middle'>🚌</text></svg>" />
 </head>
 <body>
@@ -98,6 +98,11 @@
 
     <!-- GTFS有効期間外などの案内バナー -->
     <div id="feed-notice-banner" aria-live="polite"></div>
+
+    <!-- リアルタイム運行状況バー & 運行アラート & 道路混雑ホットスポット（ODPT連携時のみ表示） -->
+    <div id="rt-status-panel" class="rt-status-panel hidden"></div>
+    <div id="rt-alerts-banner" class="rt-alerts-banner hidden" role="region" aria-label="運行お知らせ"></div>
+    <div id="rt-hotspots-panel" class="rt-hotspots-panel hidden"></div>
 
     <!-- ===== 経路検索タブ ===== -->
     <section id="route-tab" class="tab-pane" role="tabpanel" aria-labelledby="tab-btn-route">
@@ -324,11 +329,20 @@
   <footer class="footer">
     <p>交通データは松江市交通局および一畑バスの標準的なバス情報フォーマット（GTFS-JP）に基づいています（2026年11月1日改正ダイヤに対応）。</p>
     <p id="footer-feed-meta" class="footer-feed-meta"></p>
-    <p>データ提供: <a href="https://matsue-bus.jp/opendata" target="_blank" rel="noopener">松江市交通局オープンデータ</a></p>
+    <p>
+      データ提供:
+      <a href="https://matsue-bus.jp/opendata" target="_blank" rel="noopener">松江市交通局オープンデータ</a>
+      ／
+      <a href="https://www.odpt.org/" target="_blank" rel="noopener">公共交通オープンデータセンター（ODPT）</a>
+    </p>
+    <p class="footer-disclaimer">
+      ※本アプリは非公式アプリであり、表示される時刻・リアルタイム運行状況・混雑予測（他バスの走行状況に基づく独自推定）の正確性・完全性を保証するものではありません。最新の運行情報は各事業者の公式案内をご確認ください。<br />
+      ※本アプリに関するお問い合わせは <a id="footer-contact-link" href="https://github.com/hikarikyo/matsuebus/issues" target="_blank" rel="noopener">開発者窓口（GitHub Issues）</a> までお願いいたします（松江市交通局・一畑バス株式会社へ直接お問い合わせにならないようお願いします）。
+    </p>
   </footer>
 
   <!-- 事前パース済みGTFSデータ & アプリメインロジック -->
   <script src="gtfs_data.js?v=20261101"></script>
-  <script src="app.js?v=20261220"></script>
+  <script src="app.js?v=20261222"></script>
 </body>
 </html>

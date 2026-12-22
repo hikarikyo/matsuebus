@@ -1,0 +1,19 @@
+{
+  "name": "matsue-bus-nav",
+  "version": "2.0.0",
+  "description": "松江・出雲バスナビ（GTFS-JP + ODPT GTFS-RT リアルタイム表示＆プローブバス道路混雑遅延予測 / Cloud Run 対応）",
+  "private": true,
+  "main": "server.js",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test test/*.test.js",
+    "check:gtfs": "node scripts/update-gtfs.js --check",
+    "update:gtfs": "node scripts/update-gtfs.js"
+  },
+  "dependencies": {
+    "gtfs-realtime-bindings": "^1.1.1"
+  }
+}
