@@ -2637,6 +2637,11 @@ body::after {
   color: var(--teal);
 }
 
+.rt-badge-early {
+  background: var(--accent-subtle);
+  color: var(--accent);
+}
+
 .rt-badge-delay {
   background: var(--amber-subtle);
   color: var(--amber);
@@ -2657,6 +2662,36 @@ body::after {
   background: color-mix(in srgb, var(--accent) 12%, var(--amber-subtle));
   color: var(--amber);
   border: 1px dashed color-mix(in srgb, var(--amber) 55%, transparent);
+}
+
+.rt-degraded-note {
+  width: 100%;
+  margin-top: 0.35rem;
+  padding: 0.38rem 0.6rem;
+  border-radius: var(--radius-sm);
+  background: var(--amber-subtle);
+  color: var(--amber);
+  font-size: 0.74rem;
+  font-weight: 600;
+}
+
+.rt-alert-link {
+  display: inline-block;
+  margin-top: 0.25rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+.departure-card.is-canceled,
+.dep-row-wrap.is-canceled {
+  opacity: 0.72;
+  border-color: color-mix(in srgb, var(--rose) 45%, transparent);
+}
+
+.dep-row-wrap.is-past-hidden {
+  display: none;
 }
 
 .rt-prediction-reason {

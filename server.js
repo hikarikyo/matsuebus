@@ -2,12 +2,11 @@
  * 松江・出雲バスナビ - Google Cloud Run 対応軽量サーバー
  *
  * 特徴:
- * - 外部フレームワーク不使用（標準 http + zlib のみ）で超軽量・高速コールドスタート
- * - 完全ユーザートリガー（バックグラウンド常時処理なし・スケールトゥゼロ対応で実質0円運用）
- * - 静的アセットのホワイトリスト配信＋gzip圧縮（gtfs_data.js の転送量を大幅削減）
- * - ODPT GTFS-RT の短期キャッシュ中継＋プローブバス道路混雑遅延予測 API
- * - ODPT 基本ライセンス準拠（トークン秘匿・同一オリジン制限・画面表示用の最小要約のみ返却）
- * - 環境変数 APP_ACCESS_KEY による許可ユーザー専用パスコード認証
+ * - 標準 http + zlib のみの超軽量構成（高速コールドスタート・最小メモリ）
+ * - 完全ユーザートリガー（バックグラウンド常時処理なし・スケールトゥゼロ対応）
+ * - ホワイトリスト静的配信＋非同期事前 gzip 圧縮＋ETag/304 対応
+ * - ODPT GTFS-RT の部分障害通知（degraded）・ネガティブキャッシュ・解析メモ化・trip_id突合率監視
+ * - XFF末尾基準の実IP/HTTPS判定・IP/全体レート制限・Fail-Closed起動・EXPECT_IAPヘッダ検証・CSP
  */
 
 'use strict';
@@ -16,16 +15,49 @@ const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const zlib = require('zlib');
+const crypto = require('crypto');
 
 const { loadStaticGtfsIndex } = require('./lib/gtfs-static');
-const { createOdptRtClient } = require('./lib/odpt-rt-client');
+const { createOdptRtClient, sanitizeHttpsUrl } = require('./lib/odpt-rt-client');
 const { createCongestionPredictor } = require('./lib/congestion-predictor');
 const { createAccessAuth } = require('./lib/access-auth');
 
 const MAX_BODY_BYTES = 32 * 1024;
+const BODY_READ_TIMEOUT_MS = 5000;
 const MAX_TRIP_REQUESTS = 40;
+const API_RATE_WINDOW_MS = 60 * 1000;
+const API_MAX_PER_IP_PER_MIN = 20;
+const API_MAX_GLOBAL_PER_MIN = 120;
+const API_MAX_FORCE_PER_IP_PER_MIN = 2;
+const FORCE_REFRESH_MIN_GLOBAL_GAP_MS = 20000;
+const MAX_RATE_TRACKER_IPS = 500;
+const MATCH_RATE_WARN_THRESHOLD = 0.8;
+const MATCH_RATE_WARN_COOLDOWN_MS = 10 * 60 * 1000;
 
-// 公開を許可する静的ファイルのみを厳格にホワイトリスト管理（設定・ソースコード漏洩防止）
+const APP_CSP = [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-inline'",
+  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+  "font-src 'self' https://fonts.gstatic.com",
+  "img-src 'self' data:",
+  "connect-src 'self'",
+  "manifest-src 'self'",
+  "worker-src 'self'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "frame-ancestors 'none'"
+].join('; ');
+
+const LOGIN_CSP = [
+  "default-src 'none'",
+  "style-src 'unsafe-inline'",
+  "script-src 'unsafe-inline'",
+  "form-action 'self'",
+  "base-uri 'self'",
+  "frame-ancestors 'none'"
+].join('; ');
+
+// 公開を許可する静的ファイルのみを厳格にホワイトリスト管理
 const STATIC_FILES = {
   '/': { file: 'index.html', contentType: 'text/html; charset=utf-8', cacheControl: 'no-cache' },
   '/index.html': { file: 'index.html', contentType: 'text/html; charset=utf-8', cacheControl: 'no-cache' },
@@ -60,27 +92,58 @@ function loadDotEnvIfExists(envPath) {
 }
 
 /**
- * リクエストが HTTPS（Cloud Run のロードバランサ経由含む）か判定する
+ * 信頼できるプロキシ段数に基づき x-forwarded-proto の末尾側から HTTPS 接続か判定する（偽装防止）
  * @param {http.IncomingMessage} req リクエスト
  * @returns {boolean}
  */
 function isHttpsRequest(req) {
-  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  const raw = String(req.headers['x-forwarded-proto'] || '');
+  const parts = raw.split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+  const proto = parts.length > 0 ? parts[parts.length - 1] : '';
   return proto === 'https' || Boolean(req.socket && req.socket.encrypted);
 }
 
 /**
- * クライアントIPを取得する
+ * 信頼できるプロキシ段数に基づき x-forwarded-for の後ろから実クライアントIPを取得する（先頭偽装対策）
+ * Cloud Run 直接配信（TRUSTED_PROXY_HOPS=1）では Google Front End が末尾へ追記した実IPを取得。
  * @param {http.IncomingMessage} req リクエスト
+ * @param {number} trustedProxyHops 信頼するプロキシ段数（デフォルト1）
  * @returns {string}
  */
-function getClientIp(req) {
-  const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-  return forwarded || (req.socket && req.socket.remoteAddress) || 'unknown';
+function getClientIp(req, trustedProxyHops = 1) {
+  const raw = String(req.headers['x-forwarded-for'] || '');
+  const parts = raw.split(',').map(s => s.trim()).filter(Boolean);
+  if (parts.length > 0) {
+    const hops = Math.max(1, Math.floor(Number(trustedProxyHops) || 1));
+    const targetIdx = Math.max(0, parts.length - hops);
+    return parts[targetIdx];
+  }
+  return (req.socket && req.socket.remoteAddress) || 'unknown';
 }
 
 /**
- * 同一オリジンからのリクエストか検証する（ODPT再配布防止・CSRF対策）
+ * Accept-Encoding ヘッダが gzip を受け入れ可能か判定する（gzip;q=0 に対応）
+ * @param {string} acceptEncoding ヘッダ値
+ * @returns {boolean}
+ */
+function acceptsGzip(acceptEncoding) {
+  if (!acceptEncoding) return false;
+  const parts = String(acceptEncoding).toLowerCase().split(',');
+  for (const part of parts) {
+    const [enc, ...params] = part.trim().split(';').map(s => s.trim());
+    if (enc !== 'gzip' && enc !== '*') continue;
+    const qParam = params.find(p => p.startsWith('q='));
+    if (qParam) {
+      const qVal = parseFloat(qParam.slice(2));
+      if (Number.isFinite(qVal) && qVal <= 0) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
+ * 同一オリジンからのリクエストか検証する（CSRF対策・クロスオリジンAPI利用防止）
  * @param {http.IncomingMessage} req リクエスト
  * @returns {boolean}
  */
@@ -103,46 +166,89 @@ function isSameOriginRequest(req) {
 }
 
 /**
- * リクエストボディをサイズ上限付きで読み込む
+ * リクエストボディをサイズ上限・読み取りタイムアウト付きで読み込む
  * @param {http.IncomingMessage} req リクエスト
  * @returns {Promise<string>}
  */
 function readRequestBody(req) {
   return new Promise((resolve, reject) => {
     let total = 0;
+    let settled = false;
     const chunks = [];
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      reject(new Error('BODY_TIMEOUT'));
+      req.destroy();
+    }, BODY_READ_TIMEOUT_MS);
+
     req.on('data', chunk => {
       total += chunk.length;
       if (total > MAX_BODY_BYTES) {
-        reject(new Error('PAYLOAD_TOO_LARGE'));
-        req.destroy();
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(new Error('PAYLOAD_TOO_LARGE'));
+          req.destroy();
+        }
         return;
       }
       chunks.push(chunk);
     });
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
-    req.on('error', reject);
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(Buffer.concat(chunks).toString('utf8'));
+    });
+    req.on('error', err => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      reject(err);
+    });
   });
 }
 
 /**
  * JSON レスポンスを送信する
- * @param {http.ServerResponse} res レスポンス
- * @param {number} status HTTPステータスコード
- * @param {object} payload JSONオブジェクト
- * @param {Record<string, string>} extraHeaders 追加ヘッダ
  */
 function sendJson(res, status, payload, extraHeaders = {}) {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
+    'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'same-origin',
     'X-Frame-Options': 'DENY',
     ...extraHeaders
   });
   res.end(body);
+}
+
+/**
+ * 本番モードの Fail-Closed 起動チェック（誤って無認証公開される事故を防止）
+ * @param {object} env 環境変数オブジェクト
+ * @returns {{ ok: boolean, mode: string, reason?: string }}
+ */
+function validateStartupSecurityMode(env = process.env) {
+  const hasPasscode = Boolean((env.APP_ACCESS_KEY || '').trim());
+  const expectIap = env.EXPECT_IAP === '1' || env.EXPECT_IAP === 'true';
+  const allowPublic = env.ALLOW_PUBLIC_MODE === '1' || env.ALLOW_PUBLIC_MODE === 'true';
+  const isProd = env.NODE_ENV === 'production';
+
+  if (expectIap) return { ok: true, mode: 'iap' };
+  if (hasPasscode) return { ok: true, mode: 'passcode' };
+  if (allowPublic) return { ok: true, mode: 'public-explicit' };
+  if (!isProd) return { ok: true, mode: 'dev-open' };
+
+  return {
+    ok: false,
+    mode: 'blocked',
+    reason: '本番環境（NODE_ENV=production）では EXPECT_IAP=1、APP_ACCESS_KEY、または明示的な ALLOW_PUBLIC_MODE=1 のいずれかの設定が必須です。'
+  };
 }
 
 /**
@@ -160,15 +266,73 @@ function createAppServer(options = {}) {
   const predictor = options.predictor || createCongestionPredictor(staticIndex);
   const accessAuth = options.accessAuth || createAccessAuth({
     accessKeysRaw: options.appAccessKey ?? process.env.APP_ACCESS_KEY ?? '',
-    sessionSecret: options.appSessionSecret ?? process.env.APP_SESSION_SECRET ?? ''
+    sessionSecret: options.appSessionSecret ?? process.env.APP_SESSION_SECRET ?? '',
+    nowFn: options.nowFn,
+    delayFn: options.authDelayFn
   });
-  const contactUrl = options.contactUrl ?? process.env.CONTACT_URL ?? 'https://github.com/hikarikyo/matsuebus/issues';
+  const expectIap = options.expectIap ?? (process.env.EXPECT_IAP === '1' || process.env.EXPECT_IAP === 'true');
+  const trustedProxyHops = options.trustedProxyHops ?? (parseInt(process.env.TRUSTED_PROXY_HOPS || '1', 10) || 1);
+  const rawContactUrl = options.contactUrl ?? process.env.CONTACT_URL ?? 'https://github.com/hikarikyo/matsuebus/issues';
+  const contactUrl = sanitizeHttpsUrl(rawContactUrl) || 'https://github.com/hikarikyo/matsuebus/issues';
   const nowFn = options.nowFn || (() => Date.now());
+  const apiMaxPerIpPerMin = options.apiMaxPerIpPerMin ?? API_MAX_PER_IP_PER_MIN;
+  const apiMaxGlobalPerMin = options.apiMaxGlobalPerMin ?? API_MAX_GLOBAL_PER_MIN;
 
-  // 静的ファイル（特に 5.8MB の gtfs_data.js）の gzip 済みバッファを初回アクセス時に遅延キャッシュ（メモリと転送量を節約）
+  // API レート制限トラッカー（IP単位・全体・forceRefresh間隔）
+  const apiIpRates = new Map();
+  let apiGlobalRate = { windowStart: 0, count: 0 };
+  let lastGlobalForceRefreshMs = 0;
+  let lastMatchRateWarnMs = 0;
+
+  function checkApiRateLimit(clientIp, wantForceRefresh) {
+    const now = nowFn();
+    if (now - apiGlobalRate.windowStart > API_RATE_WINDOW_MS) {
+      apiGlobalRate = { windowStart: now, count: 0 };
+    }
+    if (apiGlobalRate.count >= apiMaxGlobalPerMin) {
+      return { allowed: false, retryAfterSecs: Math.max(1, Math.ceil((API_RATE_WINDOW_MS - (now - apiGlobalRate.windowStart)) / 1000)) };
+    }
+
+    if (apiIpRates.size > MAX_RATE_TRACKER_IPS) {
+      for (const [ip, rec] of apiIpRates.entries()) {
+        if (now - rec.windowStart > API_RATE_WINDOW_MS) apiIpRates.delete(ip);
+      }
+      while (apiIpRates.size > MAX_RATE_TRACKER_IPS) {
+        const oldest = apiIpRates.keys().next().value;
+        if (oldest === undefined) break;
+        apiIpRates.delete(oldest);
+      }
+    }
+
+    let ipRec = apiIpRates.get(clientIp);
+    if (!ipRec || now - ipRec.windowStart > API_RATE_WINDOW_MS) {
+      ipRec = { windowStart: now, count: 0, forceCount: 0 };
+      apiIpRates.set(clientIp, ipRec);
+    }
+    if (ipRec.count >= apiMaxPerIpPerMin) {
+      return { allowed: false, retryAfterSecs: Math.max(1, Math.ceil((API_RATE_WINDOW_MS - (now - ipRec.windowStart)) / 1000)) };
+    }
+
+    apiGlobalRate.count += 1;
+    ipRec.count += 1;
+
+    // forceRefresh は IP あたり毎分2回かつ全体で最小20秒間隔に制限（超過時は通常キャッシュ利用へダウングレード）
+    let allowForce = false;
+    if (wantForceRefresh) {
+      if (ipRec.forceCount < API_MAX_FORCE_PER_IP_PER_MIN && (now - lastGlobalForceRefreshMs) >= FORCE_REFRESH_MIN_GLOBAL_GAP_MS) {
+        allowForce = true;
+        ipRec.forceCount += 1;
+        lastGlobalForceRefreshMs = now;
+      }
+    }
+
+    return { allowed: true, allowForce };
+  }
+
+  // 静的ファイルキャッシュ（ETag＋非同期事前gzip生成）
   const staticCache = new Map();
 
-  function getStaticAsset(pathname) {
+  function buildAssetEntry(pathname) {
     const entry = STATIC_FILES[pathname];
     if (!entry) return null;
     const fullPath = path.join(rootDir, entry.file);
@@ -181,16 +345,35 @@ function createAppServer(options = {}) {
     }
 
     const raw = fs.readFileSync(fullPath);
-    const gzipped = raw.length >= 1024 ? zlib.gzipSync(raw, { level: 6 }) : null;
+    const etag = `"${crypto.createHash('sha256').update(raw).digest('hex').slice(0, 16)}"`;
     const item = {
       mtimeMs: stat.mtimeMs,
       raw,
-      gzipped,
+      gzipped: null,
+      etag,
       contentType: entry.contentType,
       cacheControl: entry.cacheControl
     };
     staticCache.set(pathname, item);
+
+    // イベントループを止めずに非同期で gzip を事前生成
+    if (raw.length >= 1024) {
+      zlib.gzip(raw, { level: 6 }, (err, compressed) => {
+        if (!err && staticCache.get(pathname) === item) {
+          item.gzipped = compressed;
+        }
+      });
+    }
     return item;
+  }
+
+  // 起動直後に主要アセット（gtfs_data.js 等）の非同期事前読み込み＆gzip圧縮をスケジュール
+  if (options.prewarmStatic !== false) {
+    setImmediate(() => {
+      for (const p of Object.keys(STATIC_FILES)) {
+        try { buildAssetEntry(p); } catch {}
+      }
+    }).unref();
   }
 
   return http.createServer(async (req, res) => {
@@ -202,6 +385,12 @@ function createAppServer(options = {}) {
       // 1. ヘルスチェック（認証不要・ODPTアクセスなし）
       if (pathname === '/healthz' && (method === 'GET' || method === 'HEAD')) {
         sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      // 1b. EXPECT_IAP=1 指定時は IAP が付与するユーザーメールヘッダの存在を検証（IAP未経由アクセス遮断）
+      if (expectIap && !req.headers['x-goog-authenticated-user-email']) {
+        sendJson(res, 403, { error: 'IAP認証が必要です。' });
         return;
       }
 
@@ -219,7 +408,9 @@ function createAppServer(options = {}) {
         res.writeHead(200, {
           'Content-Type': 'text/html; charset=utf-8',
           'Cache-Control': 'no-store',
+          'Content-Security-Policy': LOGIN_CSP,
           'X-Content-Type-Options': 'nosniff',
+          'Referrer-Policy': 'same-origin',
           'X-Frame-Options': 'DENY'
         });
         res.end(accessAuth.renderLoginPage(errMsg));
@@ -236,13 +427,20 @@ function createAppServer(options = {}) {
           sendJson(res, 403, { error: 'Forbidden' });
           return;
         }
-        const clientIp = getClientIp(req);
+        const clientIp = getClientIp(req, trustedProxyHops);
         if (accessAuth.isRateLimited(clientIp)) {
-          res.writeHead(303, { Location: '/login?error=rate' });
+          res.writeHead(303, { Location: '/login?error=rate', 'Cache-Control': 'no-store' });
           res.end();
           return;
         }
-        const rawBody = await readRequestBody(req);
+        let rawBody = '';
+        try {
+          rawBody = await readRequestBody(req);
+        } catch (err) {
+          const code = err && err.message === 'PAYLOAD_TOO_LARGE' ? 413 : 408;
+          sendJson(res, code, { error: 'リクエストボディが不正です。' });
+          return;
+        }
         const contentType = String(req.headers['content-type'] || '').toLowerCase();
         let passcode = '';
         if (contentType.includes('application/json')) {
@@ -260,7 +458,7 @@ function createAppServer(options = {}) {
           });
           res.end();
         } else {
-          accessAuth.recordFailure(clientIp);
+          await accessAuth.recordFailureAndDelay(clientIp);
           res.writeHead(303, { Location: '/login?error=invalid', 'Cache-Control': 'no-store' });
           res.end();
         }
@@ -292,7 +490,7 @@ function createAppServer(options = {}) {
         return;
       }
 
-      // 4. クライアント設定 API（リアルタイム有効状態・認証有無・問い合わせ先）
+      // 4. クライアント設定 API
       if (pathname === '/api/config' && method === 'GET') {
         sendJson(res, 200, {
           realtimeEnabled: rtClient.isEnabled(),
@@ -303,18 +501,21 @@ function createAppServer(options = {}) {
         return;
       }
 
-      // 5. GTFS-RT 画面表示用クエリ＆道路混雑遅延予測 API（ODPT再配布防止設計）
+      // 5. GTFS-RT 画面表示用クエリ＆道路混雑遅延予測 API
       if (pathname === '/api/gtfs-rt/query' && method === 'POST') {
         if (!isSameOriginRequest(req)) {
           sendJson(res, 403, { error: 'クロスオリジンからのAPI呼び出しは許可されていません。' });
           return;
         }
 
+        const clientIp = getClientIp(req, trustedProxyHops);
+
         if (!rtClient.isEnabled()) {
           sendJson(res, 200, {
             enabled: false,
             ok: false,
             isStale: true,
+            degraded: { tripUpdate: true, vehicle: true, alert: true },
             trips: {},
             alerts: [],
             hotspots: []
@@ -327,12 +528,19 @@ function createAppServer(options = {}) {
           const rawBody = await readRequestBody(req);
           bodyJson = rawBody ? JSON.parse(rawBody) : {};
         } catch (err) {
-          const code = err && err.message === 'PAYLOAD_TOO_LARGE' ? 413 : 400;
+          const code = err && err.message === 'PAYLOAD_TOO_LARGE' ? 413 : (err && err.message === 'BODY_TIMEOUT' ? 408 : 400);
           sendJson(res, code, { error: 'リクエスト形式が不正です。' });
           return;
         }
 
-        const forceRefresh = Boolean(bodyJson.forceRefresh);
+        const rate = checkApiRateLimit(clientIp, Boolean(bodyJson.forceRefresh));
+        if (!rate.allowed) {
+          sendJson(res, 429, { error: 'リクエストが多すぎます。しばらく待ってから再度お試しください。' }, {
+            'Retry-After': String(rate.retryAfterSecs)
+          });
+          return;
+        }
+
         const rawTripReqs = Array.isArray(bodyJson.tripRequests) ? bodyJson.tripRequests : [];
         const tripRequests = rawTripReqs
           .slice(0, MAX_TRIP_REQUESTS)
@@ -340,34 +548,48 @@ function createAppServer(options = {}) {
           .map(r => ({
             tripId: r.tripId,
             boardStopId: typeof r.boardStopId === 'string' ? r.boardStopId.slice(0, 64) : '',
-            alightStopId: typeof r.alightStopId === 'string' ? r.alightStopId.slice(0, 64) : ''
+            alightStopId: typeof r.alightStopId === 'string' ? r.alightStopId.slice(0, 64) : '',
+            boardSeq: Number.isFinite(Number(r.boardSeq)) ? Number(r.boardSeq) : undefined,
+            alightSeq: Number.isFinite(Number(r.alightSeq)) ? Number(r.alightSeq) : undefined
           }));
 
-        const snapshot = await rtClient.getSnapshot(forceRefresh);
+        const snapshot = await rtClient.getSnapshot(rate.allowForce);
         const analysis = predictor.analyzeSnapshot(snapshot, nowFn());
+
+        // ダイヤ改正による静的データとの trip_id 突合率低下を検知・ログ出力
+        if (analysis.ok && analysis.staticMatchRate != null && analysis.totalRtTripCount >= 5) {
+          if (analysis.staticMatchRate < MATCH_RATE_WARN_THRESHOLD && (nowFn() - lastMatchRateWarnMs) > MATCH_RATE_WARN_COOLDOWN_MS) {
+            lastMatchRateWarnMs = nowFn();
+            console.warn(
+              `[GTFS-RT] 静的データ突合率が低下しています: ${(analysis.staticMatchRate * 100).toFixed(1)}% ` +
+              `(${analysis.staticMatchedCount}/${analysis.totalRtTripCount}) - gtfs_data.js の更新・再デプロイを確認してください。`
+            );
+          }
+        }
 
         if (!snapshot.ok || snapshot.isStale || !analysis.ok) {
           sendJson(res, 200, {
             enabled: true,
             ok: false,
             isStale: true,
+            fromNegativeCache: Boolean(snapshot.fromNegativeCache),
             fetchedAtMs: snapshot.fetchedAtMs,
             feedTimestampMs: snapshot.feedTimestampMs,
+            degraded: snapshot.degraded || { tripUpdate: true, vehicle: true, alert: true },
             activeBusCount: 0,
             trips: {},
             alerts: [],
-            hotspots: [],
-            errors: snapshot.errors
+            hotspots: []
           });
           return;
         }
 
-        // 画面表示に必要な便のみを予測・要約して返す（全量再配布を防止）
         const tripsResult = {};
         for (const tReq of tripRequests) {
           const pred = predictor.predictForTripRequest(tReq, analysis);
           const hasAnyInfo =
             pred.isCanceled ||
+            pred.isSkipped ||
             pred.officialDelaySecs != null ||
             pred.vehicle != null ||
             pred.predictedDelaySecs != null ||
@@ -387,7 +609,9 @@ function createAppServer(options = {}) {
           fromCache: Boolean(snapshot.fromCache),
           fetchedAtMs: snapshot.fetchedAtMs,
           feedTimestampMs: snapshot.feedTimestampMs,
-          activeBusCount: analysis.activeTrips.size,
+          degraded: snapshot.degraded || { tripUpdate: false, vehicle: false, alert: false },
+          activeBusCount: analysis.activeVehicleCount,
+          staticMatchRate: analysis.staticMatchRate,
           trips: tripsResult,
           alerts: (snapshot.alerts || []).slice(0, 10),
           hotspots: analysis.hotspots || []
@@ -395,27 +619,37 @@ function createAppServer(options = {}) {
         return;
       }
 
-      // 6. 静的アセット配信（ホワイトリスト＋gzip圧縮）
+      // 6. 静的アセット配信（ホワイトリスト＋ETag/304＋非同期gzip圧縮）
       if (method === 'GET' || method === 'HEAD') {
-        const asset = getStaticAsset(pathname);
+        const asset = buildAssetEntry(pathname);
         if (asset) {
-          const acceptEncoding = String(req.headers['accept-encoding'] || '');
-          const useGzip = Boolean(asset.gzipped) && acceptEncoding.includes('gzip');
-          const body = useGzip ? asset.gzipped : asset.raw;
-
-          const headers = {
+          const baseHeaders = {
             'Content-Type': asset.contentType,
-            'Content-Length': String(body.length),
             'Cache-Control': asset.cacheControl,
+            'ETag': asset.etag,
             'Vary': 'Accept-Encoding',
             'X-Content-Type-Options': 'nosniff',
             'Referrer-Policy': 'same-origin',
             'X-Frame-Options': 'DENY'
           };
-          if (useGzip) {
-            headers['Content-Encoding'] = 'gzip';
+          if (pathname === '/' || pathname === '/index.html') {
+            baseHeaders['Content-Security-Policy'] = APP_CSP;
           }
-          res.writeHead(200, headers);
+
+          if (req.headers['if-none-match'] === asset.etag) {
+            res.writeHead(304, baseHeaders);
+            res.end();
+            return;
+          }
+
+          const useGzip = Boolean(asset.gzipped) && acceptsGzip(req.headers['accept-encoding']);
+          const body = useGzip ? asset.gzipped : asset.raw;
+          baseHeaders['Content-Length'] = String(body.length);
+          if (useGzip) {
+            baseHeaders['Content-Encoding'] = 'gzip';
+          }
+
+          res.writeHead(200, baseHeaders);
           if (method === 'HEAD') {
             res.end();
           } else {
@@ -435,20 +669,28 @@ function createAppServer(options = {}) {
   });
 }
 
-// 直接実行された場合のみサーバーを起動する（テストからの require 時には自動起動しない）
+// 直接実行された場合のみサーバーを起動する
 if (require.main === module) {
   loadDotEnvIfExists(path.join(__dirname, '.env'));
+
+  const secCheck = validateStartupSecurityMode(process.env);
+  if (!secCheck.ok) {
+    console.error(`[起動中止] ${secCheck.reason}`);
+    process.exit(1);
+  }
 
   const port = parseInt(process.env.PORT || '8080', 10);
   const server = createAppServer();
 
   server.listen(port, '0.0.0.0', () => {
     console.log(`松江・出雲バスナビ サーバー起動: http://0.0.0.0:${port}`);
+    console.log(`  セキュリティモード: ${secCheck.mode}`);
     console.log(`  GTFS-RT: ${process.env.ODPT_ACCESS_TOKEN ? '有効（ODPT連携）' : '無効（ODPT_ACCESS_TOKEN未設定）'}`);
-    console.log(`  アクセス認証: ${process.env.APP_ACCESS_KEY ? '有効（パスコード保護）' : '無効（公開モード）'}`);
+    if (secCheck.mode === 'passcode' && !(process.env.APP_SESSION_SECRET || '').trim()) {
+      console.warn('  [警告] APP_SESSION_SECRET が未設定です。本番運用では独立した秘密鍵の設定を推奨します。');
+    }
   });
 
-  // Cloud Run の SIGTERM によるグレースフルシャットダウン対応
   const shutdown = (signal) => {
     console.log(`${signal} を受信しました。サーバーを終了します...`);
     server.close(() => {
@@ -462,5 +704,9 @@ if (require.main === module) {
 
 module.exports = {
   createAppServer,
-  loadDotEnvIfExists
+  loadDotEnvIfExists,
+  getClientIp,
+  isHttpsRequest,
+  acceptsGzip,
+  validateStartupSecurityMode
 };

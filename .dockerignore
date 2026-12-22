@@ -2,6 +2,8 @@
 .github
 .env
 .env.*
+iap_settings.json
+iap_settings.yaml
 node_modules
 test
 scripts

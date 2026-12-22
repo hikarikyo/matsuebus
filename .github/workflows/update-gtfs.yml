@@ -3,7 +3,7 @@ name: Update GTFS Data
 on:
   schedule:
     # 毎月1日および毎週月曜の朝 (JST 09:00 / UTC 00:00) にローカルの有効期限を確認
-    # ※ --if-expired により、有効期間内は松江市サーバーへ一切アクセスせず即終了します
+    # ※ --if-expired により、有効期限14日前より前は松江市サーバーへ一切アクセスせず即終了します
     - cron: '0 0 1 * *'
     - cron: '0 0 * * 1'
   workflow_dispatch:
@@ -17,6 +17,10 @@ on:
         type: boolean
         default: false
 
+concurrency:
+  group: update-gtfs
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
@@ -25,14 +29,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: リポジトリのチェックアウト
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Node.js のセットアップ
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '20'
+          cache: 'npm'
 
-      - name: 最新GTFSデータの取得・変換
+      - name: 依存パッケージのインストール
+        run: npm ci --omit=dev
+
+      - name: 最新GTFSデータの取得・変換・妥当性チェック
         run: |
           ARGS=""
           if [ "${{ github.event_name }}" = "schedule" ]; then
@@ -45,6 +53,9 @@ jobs:
             ARGS="$ARGS --latest"
           fi
           node scripts/update-gtfs.js $ARGS
+
+      - name: 自動テストによる破損データ防止検証
+        run: npm test
 
       - name: 変更がある場合はコミット＆プッシュ
         run: |

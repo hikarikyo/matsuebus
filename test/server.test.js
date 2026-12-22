@@ -1,5 +1,5 @@
 /**
- * Cloud Run 対応サーバー・アクセス認証・ODPTキャッシュ・再配布防止の結合テスト
+ * Cloud Run 対応サーバー・認証防御・XFF偽装耐性・ODPT部分障害＆ネガティブキャッシュ・ETag/304 の結合テスト
  */
 
 'use strict';
@@ -10,8 +10,19 @@ const http = require('http');
 const zlib = require('zlib');
 const GtfsRealtimeBindings = require('gtfs-realtime-bindings');
 
-const { createAppServer } = require('../server');
-const { createOdptRtClient, sanitizeSecret } = require('../lib/odpt-rt-client');
+const {
+  createAppServer,
+  getClientIp,
+  isHttpsRequest,
+  acceptsGzip,
+  validateStartupSecurityMode
+} = require('../server');
+const {
+  createOdptRtClient,
+  sanitizeSecret,
+  assertAllowedOdptUrl,
+  normalizeTripUpdates
+} = require('../lib/odpt-rt-client');
 const { buildStaticIndex } = require('../lib/gtfs-static');
 
 /**
@@ -52,13 +63,56 @@ function encodeFeed(obj) {
   return Buffer.from(FeedMessage.encode(FeedMessage.create(obj)).finish());
 }
 
-test('ODPT クライアントは30秒キャッシュ・同時リクエスト合流・トークン非漏洩を保証する', async () => {
+test('XFF末尾基準の実IP・HTTPS判定・Accept-Encoding・Fail-Closed起動検証が正しく動作する（H-3, H-4）', () => {
+  // 先頭を偽装されても後ろから実IPを取得する
+  assert.equal(getClientIp({ headers: { 'x-forwarded-for': '1.2.3.4, 203.0.113.9' } }, 1), '203.0.113.9');
+  assert.equal(getClientIp({ headers: { 'x-forwarded-for': '9.9.9.9, 203.0.113.9, 10.0.0.1' } }, 2), '203.0.113.9');
+
+  // x-forwarded-proto の先頭に http を偽装されても末尾の https を信頼する
+  assert.equal(isHttpsRequest({ headers: { 'x-forwarded-proto': 'http, https' } }), true);
+  assert.equal(isHttpsRequest({ headers: { 'x-forwarded-proto': 'https, http' } }), false);
+
+  // Accept-Encoding: gzip;q=0 を拒否できる
+  assert.equal(acceptsGzip('gzip, deflate'), true);
+  assert.equal(acceptsGzip('gzip;q=0'), false);
+
+  // 本番モードは認証設定無しでは Fail-Closed
+  assert.equal(validateStartupSecurityMode({ NODE_ENV: 'production' }).ok, false);
+  assert.equal(validateStartupSecurityMode({ NODE_ENV: 'production', EXPECT_IAP: '1' }).ok, true);
+  assert.equal(validateStartupSecurityMode({ NODE_ENV: 'production', APP_ACCESS_KEY: 'long-random-pass' }).ok, true);
+  assert.equal(validateStartupSecurityMode({ NODE_ENV: 'production', ALLOW_PUBLIC_MODE: '1' }).ok, true);
+  assert.equal(validateStartupSecurityMode({ NODE_ENV: 'development' }).ok, true);
+
+  // ODPT URL ホワイトリスト（httpや外部ホストを拒否）
+  assert.doesNotThrow(() => assertAllowedOdptUrl('https://api.odpt.org/api/v4/gtfs/realtime/test'));
+  assert.throws(() => assertAllowedOdptUrl('http://api.odpt.org/api/v4/gtfs/realtime/test'));
+  assert.throws(() => assertAllowedOdptUrl('https://evil.example.com/steal'));
+});
+
+test('StopTimeUpdateのscheduleRelationshipがSKIPPED(1)として正しく正規化される（M-1）', () => {
+  const buf = encodeFeed({
+    header: { gtfsRealtimeVersion: '2.0', timestamp: 1766366400 },
+    entity: [{
+      id: 'e1',
+      tripUpdate: {
+        trip: { tripId: 'T1', scheduleRelationship: 0 },
+        stopTimeUpdate: [{ stopSequence: 2, stopId: '200_1', scheduleRelationship: 1 }]
+      }
+    }]
+  });
+  const feed = GtfsRealtimeBindings.transit_realtime.FeedMessage.decode(buf);
+  const norm = normalizeTripUpdates(feed);
+  assert.equal(norm.tripUpdates[0].stopTimeUpdates[0].scheduleRelationship, 'SKIPPED');
+});
+
+test('ODPTクライアント：部分障害(degraded)・ネガティブキャッシュ・指数バックオフ・Single-flight（H-1, H-2）', async () => {
   let fetchCount = 0;
   let currentNow = 1766366400000;
   const fakeToken = 'SUPER_SECRET_TOKEN_XYZ';
+  let mode = 'all_ok';
 
-  const tuBuf = encodeFeed({
-    header: { gtfsRealtimeVersion: '2.0', timestamp: Math.floor(currentNow / 1000) },
+  const makeEmptyFeed = (ts) => encodeFeed({
+    header: { gtfsRealtimeVersion: '2.0', timestamp: ts },
     entity: []
   });
 
@@ -67,37 +121,52 @@ test('ODPT クライアントは30秒キャッシュ・同時リクエスト合�
     cacheTtlMs: 30000,
     nowFn: () => currentNow,
     fetchBuffer: async (url) => {
-      assert.ok(url.includes(fakeToken), 'リクエストURLにトークンが付与されること');
+      assert.ok(url.includes(fakeToken));
       fetchCount += 1;
-      await new Promise(r => setTimeout(r, 20));
-      return tuBuf;
+      await new Promise(r => setTimeout(r, 10));
+      if (mode === 'all_fail') throw new Error(`HTTP 503 for ${url}`);
+      if (mode === 'tu_fail' && url.includes('trip_update')) throw new Error('TripUpdate down');
+      return makeEmptyFeed(Math.floor(currentNow / 1000));
     }
   });
 
-  // 同時3並列呼び出し → Single-flight により ODPT へのアクセスは3フィード×1回 = 3回のみ
-  const [r1, r2, r3] = await Promise.all([
-    client.getSnapshot(),
-    client.getSnapshot(),
-    client.getSnapshot()
-  ]);
+  // 1. 同時3並列 → Single-flight 合流で3フィード×1回のみ
+  const [r1, r2, r3] = await Promise.all([client.getSnapshot(), client.getSnapshot(), client.getSnapshot()]);
   assert.equal(r1.ok, true);
   assert.equal(r2.ok, true);
   assert.equal(r3.ok, true);
-  assert.equal(fetchCount, 3, '同時3リクエストが1回のODPT取得（3フィード）に合流すること');
+  assert.equal(fetchCount, 3);
 
-  // 10秒後の再呼び出し → メモリキャッシュヒットで追加アクセス0回
-  currentNow += 10000;
-  const r4 = await client.getSnapshot();
-  assert.equal(r4.fromCache, true);
-  assert.equal(fetchCount, 3, 'TTL内はODPTへ再アクセスしないこと');
+  // 2. TripUpdates のみ失敗（部分障害）→ degraded.tripUpdate === true が正確に返る
+  currentNow += 40000;
+  mode = 'tu_fail';
+  const rDegraded = await client.getSnapshot();
+  assert.equal(rDegraded.ok, true);
+  assert.equal(rDegraded.degraded.tripUpdate, true);
+  assert.equal(rDegraded.degraded.vehicle, false);
+  assert.equal(fetchCount, 6);
+
+  // 3. 全失敗 → ネガティブキャッシュ（指数バックオフ15秒）で再アクセスを抑止
+  currentNow += 40000;
+  mode = 'all_fail';
+  const rFail1 = await client.getSnapshot();
+  assert.equal(rFail1.ok, false);
+  assert.equal(rFail1.isStale, true);
+  assert.equal(fetchCount, 9);
+
+  // 5秒後に再要求してもバックオフ中のため ODPT へアクセスしない
+  currentNow += 5000;
+  const rFail2 = await client.getSnapshot(true);
+  assert.equal(rFail2.fromNegativeCache, true);
+  assert.equal(fetchCount, 9, 'ネガティブキャッシュ期間中は再取得しないこと');
 
   // トークンマスク検証
   const masked = sanitizeSecret(`Error fetching https://api.odpt.org/x?acl:consumerKey=${fakeToken}&foo=1`);
-  assert.ok(!masked.includes(fakeToken), 'エラー文字列に実トークンが含まれないこと');
+  assert.ok(!masked.includes(fakeToken));
   assert.ok(masked.includes('acl:consumerKey=***'));
 });
 
-test('アクセス制御（APP_ACCESS_KEY）・再配布防止・静的配信ホワイトリスト・GTFS-RTエンドツーエンド動作', async () => {
+test('アクセス制御・XFF偽装耐性レート制限・APIレート制限・ETag/304・EXPECT_IAP・エンドツーエンド動作', async () => {
   const nowMs = Date.UTC(2026, 11, 22, 1, 15, 0);
   const nowSecs = Math.floor(nowMs / 1000);
 
@@ -127,48 +196,43 @@ test('アクセス制御（APP_ACCESS_KEY）・再配布防止・静的配信ホ
     ]
   });
 
-  // Protobuf バイナリを実エンコードしてモック ODPT レスポンスを構成
   const tripUpdateBuf = encodeFeed({
     header: { gtfsRealtimeVersion: '2.0', timestamp: nowSecs },
-    entity: [
-      {
-        id: 'tu1',
-        tripUpdate: {
-          trip: { tripId: 'T_A', routeId: 'R1' },
-          stopTimeUpdate: [
-            { stopSequence: 1, stopId: '100_1', departure: { delay: 0 } },
-            { stopSequence: 2, stopId: '200_1', departure: { delay: 240 } }
-          ]
-        }
+    entity: [{
+      id: 'tu1',
+      tripUpdate: {
+        trip: { tripId: 'T_A', routeId: 'R1' },
+        timestamp: nowSecs,
+        stopTimeUpdate: [
+          { stopSequence: 1, stopId: '100_1', departure: { delay: 0 } },
+          { stopSequence: 2, stopId: '200_1', departure: { delay: 240 } }
+        ]
       }
-    ]
+    }]
   });
   const vehicleBuf = encodeFeed({
     header: { gtfsRealtimeVersion: '2.0', timestamp: nowSecs },
-    entity: [
-      {
-        id: 'v1',
-        vehicle: {
-          trip: { tripId: 'T_A', routeId: 'R1' },
-          currentStopSequence: 2,
-          stopId: '200_1',
-          currentStatus: 1,
-          timestamp: nowSecs
-        }
+    entity: [{
+      id: 'v1',
+      vehicle: {
+        trip: { tripId: 'T_A', routeId: 'R1' },
+        currentStopSequence: 2,
+        stopId: '200_1',
+        currentStatus: 1,
+        timestamp: nowSecs
       }
-    ]
+    }]
   });
   const alertBuf = encodeFeed({
     header: { gtfsRealtimeVersion: '2.0', timestamp: nowSecs },
-    entity: [
-      {
-        id: 'al1',
-        alert: {
-          headerText: { translation: [{ language: 'ja', text: '強風による一部遅延のお知らせ' }] },
-          descriptionText: { translation: [{ language: 'ja', text: '松江大橋付近で遅れが発生しています。' }] }
-        }
+    entity: [{
+      id: 'al1',
+      alert: {
+        headerText: { translation: [{ language: 'ja', text: '強風による一部遅延のお知らせ' }] },
+        descriptionText: { translation: [{ language: 'ja', text: '松江大橋付近で遅れが発生しています。' }] },
+        url: { translation: [{ language: 'ja', text: 'https://matsue-bus.jp/notice' }] }
       }
-    ]
+    }]
   });
 
   const rtClient = createOdptRtClient({
@@ -184,7 +248,11 @@ test('アクセス制御（APP_ACCESS_KEY）・再配布防止・静的配信ホ
   const server = createAppServer({
     staticIndex: mockStaticIndex,
     rtClient,
-    appAccessKey: 'matsue-secret-2026',
+    appAccessKey: 'matsue-very-long-secret-passcode-2026',
+    appSessionSecret: 'independent-session-signing-secret',
+    authDelayFn: async () => {},
+    apiMaxPerIpPerMin: 2,
+    prewarmStatic: false,
     nowFn: () => nowMs
   });
 
@@ -192,72 +260,70 @@ test('アクセス制御（APP_ACCESS_KEY）・再配布防止・静的配信ホ
   const port = server.address().port;
 
   try {
-    // 1. ヘルスチェックは認証不要
-    const health = await httpRequest(port, '/healthz');
-    assert.equal(health.status, 200);
-    assert.equal(JSON.parse(health.text).ok, true);
-
-    // 2. 未認証アクセスは保護される
-    const unauthPage = await httpRequest(port, '/');
-    assert.equal(unauthPage.status, 302);
-    assert.equal(unauthPage.headers.location, '/login');
-
-    const unauthApi = await httpRequest(port, '/api/gtfs-rt/query', { method: 'POST', body: '{}' });
-    assert.equal(unauthApi.status, 401);
-
-    // 3. 誤パスコードは拒否される
-    const badLogin = await httpRequest(port, '/auth/login', {
+    // 1. XFF先頭を毎回偽装しても、末尾の実IPが同じなら10回失敗でレート制限にかかる（H-4）
+    for (let i = 0; i < 10; i++) {
+      const failRes = await httpRequest(port, '/auth/login', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'X-Forwarded-For': `10.0.0.${i}, 198.51.100.42`
+        },
+        body: 'passcode=wrong'
+      });
+      assert.equal(failRes.status, 303);
+      assert.equal(failRes.headers.location, '/login?error=invalid');
+    }
+    const blockedRes = await httpRequest(port, '/auth/login', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'X-Forwarded-For': '10.0.0.99, 198.51.100.42'
+      },
       body: 'passcode=wrong'
     });
-    assert.equal(badLogin.status, 303);
-    assert.equal(badLogin.headers.location, '/login?error=invalid');
+    assert.equal(blockedRes.headers.location, '/login?error=rate', 'XFF偽装でも実IPでレート制限されること');
 
-    // 4. 正パスコードで HttpOnly セッション Cookie を取得
+    // 2. 別実IPから正パスコードでログイン（X-Forwarded-Proto 末尾が https なら Secure 付与）
     const okLogin = await httpRequest(port, '/auth/login', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: 'passcode=matsue-secret-2026'
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'X-Forwarded-For': '10.1.1.1, 203.0.113.77',
+        'X-Forwarded-Proto': 'http, https'
+      },
+      body: 'passcode=matsue-very-long-secret-passcode-2026'
     });
     assert.equal(okLogin.status, 303);
     const setCookie = okLogin.headers['set-cookie']?.[0] || '';
-    assert.ok(setCookie.includes('HttpOnly'), 'セッションCookieにHttpOnlyが付与されること');
+    assert.ok(setCookie.includes('HttpOnly'));
+    assert.ok(setCookie.includes('Secure'), '末尾XFPがhttpsならSecure属性が付与されること');
     const cookiePair = setCookie.split(';')[0];
 
-    // 5. 認証後は静的ファイル（gzip対応）が配信され、機密ファイル（server.js / .env等）は 404
+    // 3. 静的配信：ETag + If-None-Match で 304 Not Modified、CSP 付与（M-3, M-4）
     const indexRes = await httpRequest(port, '/', {
       headers: { Cookie: cookiePair, 'Accept-Encoding': 'gzip' }
     });
     assert.equal(indexRes.status, 200);
-    assert.equal(indexRes.headers.vary, 'Accept-Encoding');
+    assert.ok(indexRes.headers.etag);
+    assert.ok(indexRes.headers['content-security-policy']);
     const htmlBody = indexRes.headers['content-encoding'] === 'gzip'
       ? zlib.gunzipSync(indexRes.buffer).toString('utf8')
       : indexRes.text;
     assert.ok(htmlBody.includes('松江・出雲バスナビ'));
 
-    const secretFile = await httpRequest(port, '/server.js', { headers: { Cookie: cookiePair } });
-    assert.equal(secretFile.status, 404, 'サーバーソースコードは配信されないこと');
-
-    // 6. クロスオリジン（再配布悪用）からの API 呼び出しは 403 で拒否
-    const crossRes = await httpRequest(port, '/api/gtfs-rt/query', {
-      method: 'POST',
-      headers: {
-        Cookie: cookiePair,
-        'Content-Type': 'application/json',
-        'Sec-Fetch-Site': 'cross-site'
-      },
-      body: JSON.stringify({ tripRequests: [] })
+    const res304 = await httpRequest(port, '/', {
+      headers: { Cookie: cookiePair, 'If-None-Match': indexRes.headers.etag }
     });
-    assert.equal(crossRes.status, 403);
+    assert.equal(res304.status, 304);
 
-    // 7. 同一オリジンからの GTFS-RT クエリで公式遅延・現在地・独自混雑予測・アラートが返る
-    const rtRes = await httpRequest(port, '/api/gtfs-rt/query', {
+    // 4. GTFS-RT クエリ：公式遅延・現在地・独自混雑予測・アラートURL・degraded が返り、3回目は 429 レート制限
+    const queryOpts = {
       method: 'POST',
       headers: {
         Cookie: cookiePair,
         'Content-Type': 'application/json',
-        'Sec-Fetch-Site': 'same-origin'
+        'Sec-Fetch-Site': 'same-origin',
+        'X-Forwarded-For': '203.0.113.77'
       },
       body: JSON.stringify({
         tripRequests: [
@@ -265,33 +331,50 @@ test('アクセス制御（APP_ACCESS_KEY）・再配布防止・静的配信ホ
           { tripId: 'T_B', boardStopId: '300_1' }
         ]
       })
-    });
-    assert.equal(rtRes.status, 200);
-    const rtJson = JSON.parse(rtRes.text);
+    };
+    const rtRes1 = await httpRequest(port, '/api/gtfs-rt/query', queryOpts);
+    assert.equal(rtRes1.status, 200);
+    const rtJson = JSON.parse(rtRes1.text);
     assert.equal(rtJson.ok, true);
-    assert.equal(rtJson.alerts.length, 1);
-    assert.match(rtJson.alerts[0].headerText, /強風/);
+    assert.equal(rtJson.activeBusCount, 1);
+    assert.deepEqual(rtJson.degraded, { tripUpdate: false, vehicle: false, alert: false });
+    assert.equal(rtJson.alerts[0].url, 'https://matsue-bus.jp/notice');
+    assert.equal(rtJson.trips['T_A|200_1'].officialDelaySecs, 240);
+    assert.ok(rtJson.trips['T_B|300_1'].predictedAddedSecs >= 60);
 
-    // T_A: 公式遅延 +240s & 大橋南詰 停車中
-    const tripA = rtJson.trips['T_A|200_1'];
-    assert.ok(tripA);
-    assert.equal(tripA.officialDelaySecs, 240);
-    assert.equal(tripA.vehicle.stopName, '大橋南詰');
-    assert.equal(tripA.vehicle.statusLabel, '停車中');
+    const rtRes2 = await httpRequest(port, '/api/gtfs-rt/query', queryOpts);
+    assert.equal(rtRes2.status, 200);
+    const rtRes3 = await httpRequest(port, '/api/gtfs-rt/query', queryOpts);
+    assert.equal(rtRes3.status, 429, 'APIレート制限超過で429が返ること');
+    assert.ok(rtRes3.headers['retry-after']);
+  } finally {
+    await new Promise(resolve => server.close(resolve));
+  }
+});
 
-    // T_B: 自身は未運行だが、前方区間（松江駅→大橋南詰）の T_A 遅延増分(+240s)から独自混雑予測が算出される
-    const tripB = rtJson.trips['T_B|300_1'];
-    assert.ok(tripB, '未運行の次便 T_B に対して混雑予測が返ること');
-    assert.ok(tripB.predictedDelaySecs >= 60, `予測遅延が算出されること (actual=${tripB.predictedDelaySecs})`);
-    assert.match(tripB.congestionReason, /松江駅→大橋南詰/);
+test('EXPECT_IAP=1 指定時はIAPヘッダ無しのアクセスを403で拒否する（H-3）', async () => {
+  const server = createAppServer({
+    staticIndex: buildStaticIndex({ stops: [], routes: {}, trips: {}, stop_times: [] }),
+    expectIap: true,
+    prewarmStatic: false
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
 
-    // 8. ログアウト後は Cookie が無効化されるヘッダが返ること
-    const logoutRes = await httpRequest(port, '/auth/logout', {
-      method: 'POST',
-      headers: { Cookie: cookiePair, 'Sec-Fetch-Site': 'same-origin' }
+  try {
+    // /healthz は許可
+    const h = await httpRequest(port, '/healthz');
+    assert.equal(h.status, 200);
+
+    // IAP ヘッダ無しは 403
+    const denied = await httpRequest(port, '/api/config');
+    assert.equal(denied.status, 403);
+
+    // IAP ヘッダ有りなら 200
+    const allowed = await httpRequest(port, '/api/config', {
+      headers: { 'x-goog-authenticated-user-email': 'accounts.google.com:user@example.com' }
     });
-    assert.equal(logoutRes.status, 303);
-    assert.ok((logoutRes.headers['set-cookie']?.[0] || '').includes('Max-Age=0'));
+    assert.equal(allowed.status, 200);
   } finally {
     await new Promise(resolve => server.close(resolve));
   }

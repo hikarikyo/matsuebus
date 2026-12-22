@@ -19,7 +19,13 @@ const https = require('https');
 const { execFileSync } = require('child_process');
 
 const OPENDATA_PAGE_URL = 'https://matsue-bus.jp/opendata';
-const USER_AGENT = 'MatsueBusNav-GTFS-Updater/1.0 (+https://github.com/hikarikyo/matsuebus)';
+const ALLOWED_GTFS_HOSTS = new Set([
+  'matsue-bus.jp',
+  'www.matsue-bus.jp',
+  'matsuekk.rgr.jp'
+]);
+const EXPIRY_LEAD_DAYS = 14; // 有効期限の14日前から前倒し確認を開始
+const USER_AGENT = 'MatsueBusNav-GTFS-Updater/1.1 (+https://github.com/hikarikyo/matsuebus)';
 const ROOT_DIR = path.resolve(__dirname, '..');
 const OUTPUT_JS_PATH = path.join(ROOT_DIR, 'gtfs_data.js');
 const INDEX_HTML_PATH = path.join(ROOT_DIR, 'index.html');
@@ -28,7 +34,21 @@ const MAX_REDIRECTS = 5;
 const REQUEST_TIMEOUT_MS = 30000;
 
 /**
- * 指定されたURLからバイナリまたはテキストを取得する（リダイレクト・タイムアウト・User-Agent対応）
+ * 取得先URLが許可された松江市公式ドメインかつ HTTPS であることを検証する
+ * @param {string} rawUrl 検証対象URL
+ */
+function assertAllowedGtfsUrl(rawUrl) {
+  const parsed = new URL(rawUrl);
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`HTTPS 以外のURLへのアクセスを拒否しました (${rawUrl})`);
+  }
+  if (!ALLOWED_GTFS_HOSTS.has(parsed.hostname)) {
+    throw new Error(`許可されていないホストからの取得を拒否しました (${parsed.hostname})`);
+  }
+}
+
+/**
+ * 指定されたURLからバイナリまたはテキストを取得する（許可ホスト検証・リダイレクト・タイムアウト対応）
  * @param {string} url 取得先URL
  * @param {number} redirectCount 現在のリダイレクト回数
  * @returns {Promise<{ buffer: Buffer, headers: object }>} レスポンスバッファとヘッダ
@@ -39,7 +59,13 @@ function fetchWithHeaders(url, redirectCount = 0) {
       reject(new Error(`リダイレクト回数が上限を超えました (${url})`));
       return;
     }
-    const client = url.startsWith('http://') ? http : https;
+    try {
+      assertAllowedGtfsUrl(url);
+    } catch (err) {
+      reject(err);
+      return;
+    }
+    const client = https;
     const req = client.get(url, { headers: { 'User-Agent': USER_AGENT } }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         res.resume();
@@ -76,8 +102,13 @@ function fetchHeadHeaders(url, redirectCount = 0) {
       resolve(null);
       return;
     }
-    const client = url.startsWith('http://') ? http : https;
-    const req = client.request(url, { method: 'HEAD', headers: { 'User-Agent': USER_AGENT } }, (res) => {
+    try {
+      assertAllowedGtfsUrl(url);
+    } catch {
+      resolve(null);
+      return;
+    }
+    const req = https.request(url, { method: 'HEAD', headers: { 'User-Agent': USER_AGENT } }, (res) => {
       res.resume();
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         const redirectUrl = new URL(res.headers.location, url).toString();
@@ -100,11 +131,12 @@ function fetchHeadHeaders(url, redirectCount = 0) {
 }
 
 /**
- * 日本時間 (JST) の本日日付を YYYYMMDD 形式で取得する
+ * 日本時間 (JST) の本日＋指定日数の日付を YYYYMMDD 形式で取得する
+ * @param {number} offsetDays 加算日数
  * @returns {string}
  */
-function getTodayJstYmd() {
-  const jst = new Date(Date.now() + 9 * 60 * 60 * 1000);
+function getTodayJstYmd(offsetDays = 0) {
+  const jst = new Date(Date.now() + 9 * 60 * 60 * 1000 + offsetDays * 86400000);
   const y = jst.getUTCFullYear();
   const m = String(jst.getUTCMonth() + 1).padStart(2, '0');
   const d = String(jst.getUTCDate()).padStart(2, '0');
@@ -152,6 +184,11 @@ async function findLatestGtfsZipUrl(allowFuture = false) {
   let match;
   while ((match = regex.exec(html)) !== null) {
     const zipUrl = new URL(match[1].trim(), OPENDATA_PAGE_URL).toString();
+    try {
+      assertAllowedGtfsUrl(zipUrl);
+    } catch {
+      continue; // 許可ドメイン外のリンクは無視
+    }
     const label = match[2].replace(/<[^>]+>/g, '').trim();
     const effectiveDate = parseEffectiveDateFromLabel(label);
     candidates.push({ zipUrl, label, effectiveDate });
@@ -270,9 +307,11 @@ function buildGTFSData(dir) {
   }
 
   // agency.txt の読み込み
-  parseCSV(fs.readFileSync(path.join(dir, 'agency.txt'), 'utf8')).forEach(a => {
-    if (a.agency_id) data.agency[a.agency_id] = a.agency_name;
-  });
+  if (fs.existsSync(path.join(dir, 'agency.txt'))) {
+    parseCSV(fs.readFileSync(path.join(dir, 'agency.txt'), 'utf8')).forEach(a => {
+      if (a.agency_id) data.agency[a.agency_id] = a.agency_name;
+    });
+  }
 
   // translations.txt からバス停のよみがなを抽出
   const kanaByFieldVal = {};
@@ -324,20 +363,22 @@ function buildGTFSData(dir) {
   });
 
   // calendar.txt の読み込み
-  parseCSV(fs.readFileSync(path.join(dir, 'calendar.txt'), 'utf8')).forEach(c => {
-    if (!c.service_id) return;
-    data.calendar[c.service_id] = {
-      monday: c.monday,
-      tuesday: c.tuesday,
-      wednesday: c.wednesday,
-      thursday: c.thursday,
-      friday: c.friday,
-      saturday: c.saturday,
-      sunday: c.sunday,
-      start_date: c.start_date,
-      end_date: c.end_date
-    };
-  });
+  if (fs.existsSync(path.join(dir, 'calendar.txt'))) {
+    parseCSV(fs.readFileSync(path.join(dir, 'calendar.txt'), 'utf8')).forEach(c => {
+      if (!c.service_id) return;
+      data.calendar[c.service_id] = {
+        monday: c.monday,
+        tuesday: c.tuesday,
+        wednesday: c.wednesday,
+        thursday: c.thursday,
+        friday: c.friday,
+        saturday: c.saturday,
+        sunday: c.sunday,
+        start_date: c.start_date,
+        end_date: c.end_date
+      };
+    });
+  }
 
   // calendar_dates.txt の読み込み
   if (fs.existsSync(path.join(dir, 'calendar_dates.txt'))) {
@@ -382,12 +423,68 @@ function buildGTFSData(dir) {
 }
 
 /**
- * ZIPファイルを一時ディレクトリに展開する（OS標準コマンドを使用）
+ * ZIP内の全エントリパスを事前検証し、Zip Slip（展開先ディレクトリ外への書き込み）を防止する
+ * @param {string} zipPath ZIPファイルのパス
+ * @param {string} destDir 展開先ディレクトリ
+ */
+function verifyZipEntriesSafe(zipPath, destDir) {
+  const resolvedDest = path.resolve(destDir) + path.sep;
+  let entries = [];
+  if (process.platform === 'win32') {
+    const escapedZip = zipPath.replace(/'/g, "''");
+    const out = execFileSync('powershell.exe', [
+      '-NoProfile',
+      '-Command',
+      `Add-Type -AssemblyName System.IO.Compression.FileSystem; $z=[System.IO.Compression.ZipFile]::OpenRead('${escapedZip}'); try { $z.Entries | ForEach-Object { $_.FullName } } finally { $z.Dispose() }`
+    ], { encoding: 'utf8' });
+    entries = out.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  } else {
+    const out = execFileSync('unzip', ['-Z1', zipPath], { encoding: 'utf8' });
+    entries = out.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+  }
+
+  for (const entry of entries) {
+    if (path.isAbsolute(entry) || /^[a-zA-Z]:/.test(entry)) {
+      throw new Error(`危険な絶対パスを含むZIPエントリを検出しました: ${entry}`);
+    }
+    const targetPath = path.resolve(destDir, entry);
+    if (!targetPath.startsWith(resolvedDest) && targetPath !== path.resolve(destDir)) {
+      throw new Error(`展開先外への書き込みを試みるZIPエントリを検出しました: ${entry}`);
+    }
+  }
+}
+
+/**
+ * 構築した GTFS データの最低限の妥当性（破損データ公開防止）を検証する
+ * @param {object} gtfsData 構築済みデータ
+ */
+function validateGtfsData(gtfsData) {
+  const stopCount = (gtfsData.stops || []).length;
+  const routeCount = Object.keys(gtfsData.routes || {}).length;
+  const tripCount = Object.keys(gtfsData.trips || {}).length;
+  const stopTimeCount = (gtfsData.stop_times || []).length;
+
+  if (stopCount < 100 || routeCount < 10 || tripCount < 500 || stopTimeCount < 5000) {
+    throw new Error(
+      `GTFSデータの件数が下限を満たしていません (stops=${stopCount}, routes=${routeCount}, trips=${tripCount}, stop_times=${stopTimeCount})`
+    );
+  }
+
+  const start = gtfsData.feed_info?.start_date;
+  const end = gtfsData.feed_info?.end_date;
+  if (start && end && (!/^\d{8}$/.test(start) || !/^\d{8}$/.test(end) || start > end)) {
+    throw new Error(`GTFSデータの有効期間が不正です (start=${start}, end=${end})`);
+  }
+}
+
+/**
+ * ZIPファイルを一時ディレクトリに安全に展開する（Zip Slip 事前検証付き）
  * @param {string} zipPath ZIPファイルのパス
  * @param {string} destDir 展開先ディレクトリ
  */
 function extractZip(zipPath, destDir) {
   fs.mkdirSync(destDir, { recursive: true });
+  verifyZipEntriesSafe(zipPath, destDir);
   if (process.platform === 'win32') {
     const escapedZip = zipPath.replace(/'/g, "''");
     const escapedDest = destDir.replace(/'/g, "''");
@@ -432,14 +529,15 @@ async function main() {
   try {
     const currentInfo = readCurrentFeedInfo();
 
-    // --if-expired 指定時は、ローカルデータの有効期間内であれば外部サーバーへ一切アクセスせず終了する
+    // --if-expired 指定時は、有効期限の14日前より前であれば外部サーバーへ一切アクセスせず終了する
     if (ifExpiredOnly && !forceWrite && currentInfo && currentInfo.end_date) {
-      const todayJst = getTodayJstYmd();
-      if (todayJst <= currentInfo.end_date) {
-        console.log(`現在のGTFSデータは有効期間内（〜${currentInfo.end_date}、本日: ${todayJst}）のため、外部確認をスキップしました。`);
+      const todayJst = getTodayJstYmd(0);
+      const checkThresholdYmd = getTodayJstYmd(EXPIRY_LEAD_DAYS);
+      if (checkThresholdYmd <= currentInfo.end_date) {
+        console.log(`現在のGTFSデータは有効期間内（〜${currentInfo.end_date}、本日: ${todayJst}、確認開始まで余裕あり）のため、外部確認をスキップしました。`);
         return;
       }
-      console.log(`現在のGTFSデータの有効期間（〜${currentInfo.end_date}）が終了したため、最新データを確認します。`);
+      console.log(`現在のGTFSデータの有効期間終了（${currentInfo.end_date}）が近いか終了しているため、最新データを確認します。`);
     }
 
     if (argPath && fs.existsSync(argPath) && fs.statSync(argPath).isDirectory()) {
@@ -494,11 +592,24 @@ async function main() {
     }
 
     const gtfsData = buildGTFSData(targetDir);
+    validateGtfsData(gtfsData);
     if (fetchedSourceMeta) {
       gtfsData.feed_info = { ...gtfsData.feed_info, ...fetchedSourceMeta };
     }
 
+    // 同一 version でも訂正ZIP再公開（source_url / ETag / Last-Modified の変化）があれば取り込む（M-5対策）
+    const sourceMetaChanged = Boolean(
+      fetchedSourceMeta &&
+      currentInfo &&
+      (
+        (currentInfo.source_url && fetchedSourceMeta.source_url && currentInfo.source_url !== fetchedSourceMeta.source_url) ||
+        (currentInfo.source_etag && fetchedSourceMeta.source_etag && currentInfo.source_etag !== fetchedSourceMeta.source_etag) ||
+        (currentInfo.source_last_modified && fetchedSourceMeta.source_last_modified && currentInfo.source_last_modified !== fetchedSourceMeta.source_last_modified)
+      )
+    );
+
     const isSameFeed =
+      !sourceMetaChanged &&
       currentInfo &&
       currentInfo.start_date === gtfsData.feed_info.start_date &&
       currentInfo.end_date === gtfsData.feed_info.end_date &&

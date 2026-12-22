@@ -5,6 +5,8 @@ node_modules/
 .env
 .env.*
 !.env.example
+iap_settings.json
+iap_settings.yaml
 
 # Logs
 *.log
